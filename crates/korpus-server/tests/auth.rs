@@ -6,11 +6,13 @@
 //! cookies are read from `Set-Cookie` and replayed on the `Cookie` header, so
 //! the tests observe the same credentials a browser would.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Request, Response, StatusCode, header};
 use axum_login::AuthnBackend;
 use korpus_domain::shared::{Clock, HouseholdId, Timestamp};
@@ -128,21 +130,35 @@ fn sign_in_form(username: &str, password: &str, csrf: &str) -> String {
     )
 }
 
+/// Inserts the peer address that `ConnectInfo`-based middleware (the per-IP
+/// sign-in rate limiter) reads, standing in for the address a real socket
+/// supplies.
+fn with_connect_info(mut request: Request<Body>) -> Request<Body> {
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+    request
+}
+
 fn get(uri: &str) -> Request<Body> {
-    Request::builder()
-        .method("GET")
-        .uri(uri)
-        .body(Body::empty())
-        .expect("build a GET request")
+    with_connect_info(
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .expect("build a GET request"),
+    )
 }
 
 fn get_with_cookie(uri: &str, cookie: &str) -> Request<Body> {
-    Request::builder()
-        .method("GET")
-        .uri(uri)
-        .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
-        .body(Body::empty())
-        .expect("build a GET request with a session cookie")
+    with_connect_info(
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+            .body(Body::empty())
+            .expect("build a GET request with a session cookie"),
+    )
 }
 
 fn post_form(uri: &str, body: String, cookie: Option<&str>) -> Request<Body> {
@@ -153,9 +169,11 @@ fn post_form(uri: &str, body: String, cookie: Option<&str>) -> Request<Body> {
     if let Some(cookie) = cookie {
         builder = builder.header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"));
     }
-    builder
-        .body(Body::from(body))
-        .expect("build a POST form request")
+    with_connect_info(
+        builder
+            .body(Body::from(body))
+            .expect("build a POST form request"),
+    )
 }
 
 fn post_sign_in(username: &str, password: &str, csrf: &str, cookie: Option<&str>) -> Request<Body> {

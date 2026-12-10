@@ -16,7 +16,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{FromRequestParts, State};
 use axum::http::{HeaderMap, StatusCode, request::Parts};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -33,6 +33,8 @@ use korpus_proto::v1::{
 };
 use serde::Deserialize;
 use time::Duration;
+use tower_governor::GovernorLayer;
+use tower_governor::governor::GovernorConfigBuilder;
 use tower_sessions::cookie::SameSite;
 use tower_sessions::{Expiry, Session, SessionManagerLayer};
 use tower_sessions_sqlx_store::SqliteStore;
@@ -62,6 +64,13 @@ const INACTIVITY_MINUTES: i64 = 30;
 /// clock is refused as stale before the store is touched. The binary may expose
 /// this value as configuration in a later change.
 pub const HEARTBEAT_SKEW_SECS: i64 = 300;
+
+/// Sign-in attempts one peer IP may spend immediately before the governor
+/// refuses further requests with `429 Too Many Requests`.
+const SIGN_IN_BURST: u32 = 5;
+
+/// Seconds until the sign-in governor refunds one attempt to a peer IP.
+const SIGN_IN_REFILL_SECS: u64 = 2;
 
 /// The HTTP method bound into every device request signature.
 const SIGNED_METHOD: &str = "POST";
@@ -122,11 +131,16 @@ struct AppState {
 /// Builds the application router, applying the session-store schema first.
 ///
 /// Every administrative route is protected by `FreshAdminSession`, which
-/// combines the `axum-login` session with the absolute expiry check.
+/// combines the `axum-login` session with the absolute expiry check. The
+/// sign-in endpoint additionally carries a per-peer-IP governor: it allows a
+/// burst of five attempts and then refunds one attempt every two seconds. The
+/// governor is attached only to the POST handler, so rendering the sign-in page
+/// is never throttled.
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] when the session store schema cannot be migrated.
+/// Returns [`AppError`] when the session store schema cannot be migrated or the
+/// sign-in governor configuration is invalid.
 pub async fn build_router(store: Store, clock: Arc<dyn Clock>) -> Result<axum::Router, AppError> {
     let session_store = SqliteStore::new(store.pool().clone());
     session_store
@@ -145,10 +159,25 @@ pub async fn build_router(store: Store, clock: Arc<dyn Clock>) -> Result<axum::R
     let auth_layer = AuthManagerLayerBuilder::new(backend, session_layer).build();
     let state = AppState { store, clock };
 
+    let mut governor_builder = GovernorConfigBuilder::default();
+    let governor_config = governor_builder
+        .per_second(SIGN_IN_REFILL_SECS)
+        .burst_size(SIGN_IN_BURST)
+        .finish()
+        .ok_or_else(|| {
+            AppError::new(
+                "building the sign-in governor failed",
+                "the burst size and refill period must be non-zero",
+            )
+        })?;
+    let sign_in_routes = post(sign_in)
+        .layer(GovernorLayer::<_, _, Body>::new(governor_config))
+        .merge(get(sign_in_page));
+
     Ok(Router::new()
         .route("/v1/enroll", post(enroll))
         .route("/v1/heartbeat", post(heartbeat))
-        .route("/sign-in", get(sign_in_page).post(sign_in))
+        .route("/sign-in", sign_in_routes)
         .route("/sign-out", post(sign_out))
         .route("/admin", get(admin))
         .layer(auth_layer)

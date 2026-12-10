@@ -120,6 +120,36 @@ impl Store {
         Ok(())
     }
 
+    /// Returns the household the server belongs to, creating one when the
+    /// database has none.
+    ///
+    /// The oldest household is authoritative. When no household exists, a fresh
+    /// 16-byte random identity is generated, inserted with `now` as its
+    /// creation instant, and returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Database`] when the read fails, randomness cannot
+    /// be read, or the insert fails.
+    pub async fn default_household(&self, now: Timestamp) -> Result<HouseholdId, StoreError> {
+        let existing: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT id FROM households ORDER BY created_at, id LIMIT 1")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(database_error)?;
+
+        if let Some(id) = existing {
+            return Ok(HouseholdId::from_bytes(fixed_bytes("household id", &id)?));
+        }
+
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|error| StoreError::Database(format!("failed to read randomness: {error}")))?;
+        let household_id = HouseholdId::from_bytes(bytes);
+        self.ensure_household(household_id, now).await?;
+        Ok(household_id)
+    }
+
     /// Issues a single-use enrollment token for `household_id`.
     ///
     /// Only `SHA-256(code)` is stored, the token expires strictly at
