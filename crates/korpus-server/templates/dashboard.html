@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+
+{% block title %}Devices{% endblock %}
+
+{% block content %}
+<header class="page-header">
+  <div>
+    <h1>Devices</h1>
+    {% if !household_status.is_empty() %}
+    <p><span class="badge" data-status="{{ household_status }}">{{ household_status }}</span></p>
+    {% endif %}
+  </div>
+  <form method="post" action="/sign-out">
+    <input type="hidden" name="csrf" value="{{ csrf_token }}">
+    <button type="submit">Sign out</button>
+  </form>
+</header>
+
+<div class="messages">
+  {% if let Some(flash) = flash.as_deref() %}
+  <p class="message" role="status" aria-live="polite">{{ flash }}</p>
+  {% endif %}
+  {% if let Some(error) = error.as_deref() %}
+  <p class="message message-error" role="alert" aria-live="polite">{{ error }}</p>
+  {% endif %}
+</div>
+
+<ul class="counts">
+  <li>{% if device_counts.protected == 1 %}1 device protected{% else %}{{ device_counts.protected }} devices protected{% endif %}</li>
+  <li>{% if device_counts.needs_attention == 1 %}1 device needs attention{% else %}{{ device_counts.needs_attention }} devices need attention{% endif %}</li>
+  <li>{% if device_counts.action_needed == 1 %}1 device needs action{% else %}{{ device_counts.action_needed }} devices need action{% endif %}</li>
+</ul>
+
+{% if devices.is_empty() %}
+<p class="message">No devices yet. Add one with a setup code.</p>
+{% else %}
+<table>
+  <caption>Devices</caption>
+  <thead>
+    <tr>
+      <th scope="col">Device</th>
+      <th scope="col">Status</th>
+      <th scope="col">Last seen</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for device in devices %}
+    <tr{% if device.is_removed %} class="is-removed"{% endif %}>
+      <td data-label="Device">
+        <span class="device-name">{{ device.name }}</span>
+        {% if let Some(revoke_action) = device.revoke_action.as_deref() %}
+        <details class="remove">
+          <summary>Remove device</summary>
+          <p>Remove {{ device.name }}? It will stop reporting until you add it again.</p>
+          <form method="post" action="{{ revoke_action }}">
+            <input type="hidden" name="csrf" value="{{ csrf_token }}">
+            <button type="submit">Remove device</button>
+          </form>
+        </details>
+        {% endif %}
+      </td>
+      <td data-label="Status">
+        {% if device.is_removed %}
+        <span class="badge badge-removed">Removed</span>
+        {% else %}
+        <span class="badge" data-status="{{ device.status_phrase }}">{{ device.status_phrase }}</span>
+        {% endif %}
+      </td>
+      <td data-label="Last seen">{{ device.last_seen_phrase }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+<section class="panel" aria-labelledby="add-device-heading">
+  <h2 id="add-device-heading">Add a device</h2>
+
+  {% if let Some(issued_code) = issued_code.as_deref() %}
+  <div class="setup-code">
+    <p><span class="field-label">Setup code</span> <code class="code-inline">{{ issued_code }}</code></p>
+    <p>On the device, run:</p>
+    <pre><code>korpus-agent enroll --server {{ server_address }} --code {{ issued_code }} --pin {{ server_fingerprint }}</code></pre>
+    <p>This code works once. It expires in 15 minutes.</p>
+  </div>
+  {% endif %}
+
+  <form method="post" action="/setup-codes">
+    <input type="hidden" name="csrf" value="{{ csrf_token }}">
+    <button type="submit">Create a setup code</button>
+  </form>
+</section>
+{% endblock %}
