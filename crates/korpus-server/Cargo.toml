@@ -1,0 +1,11 @@
+[package]
+name = "korpus-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+description = "Household server: enrollment, scan reporting, bundle hosting, and dashboard."
+
+[lints]
+workspace = true

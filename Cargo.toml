@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/korpus-agent",
+    "crates/korpus-cli",
+    "crates/korpus-crypto",
+    "crates/korpus-domain",
+    "crates/korpus-proto",
+    "crates/korpus-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+repository = "https://github.com/m3w-dev/korpus"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"

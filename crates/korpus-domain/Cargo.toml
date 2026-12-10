@@ -1,0 +1,11 @@
+[package]
+name = "korpus-domain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+description = "Bounded-context domain models for Korpus."
+
+[lints]
+workspace = true

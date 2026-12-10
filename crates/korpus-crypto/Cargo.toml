@@ -1,0 +1,11 @@
+[package]
+name = "korpus-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+description = "Ed25519 keys, request signing, and bundle verification for Korpus."
+
+[lints]
+workspace = true
