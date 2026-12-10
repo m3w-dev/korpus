@@ -75,6 +75,8 @@ pub enum ErrorCode {
     InvalidRequest,
     /// The request lacked valid authentication.
     Unauthorized,
+    /// The enrollment token was never issued.
+    TokenUnknown,
     /// The enrollment or session token has expired.
     TokenExpired,
     /// The enrollment token has already been used.

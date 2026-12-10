@@ -15,9 +15,12 @@ axum = "0.8"
 axum-login = "0.19"
 getrandom = "0.3"
 hex = "0.4"
+korpus-crypto = { version = "0.1.0", path = "../korpus-crypto" }
 korpus-domain = { version = "0.1.0", path = "../korpus-domain" }
+korpus-proto = { version = "0.1.0", path = "../korpus-proto" }
 password-auth = "2"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.11"
 # `macros` is required for `sqlx::migrate!`; the `migrate` feature alone only
 # exposes the runtime `Migrator`.
@@ -32,7 +35,6 @@ tower-sessions-sqlx-store = { version = "0.16", features = ["sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 tempfile = "3"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate"] }
-korpus-domain = { version = "0.1.0", path = "../korpus-domain" }
 axum = "0.8"
 axum-login = "0.19"
 password-auth = "2"

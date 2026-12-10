@@ -91,6 +91,7 @@ fn t_010d_error_body_round_trip() {
             "token_already_consumed",
         ),
         (v1::ErrorCode::DeviceRevoked, "device_revoked"),
+        (v1::ErrorCode::TokenUnknown, "token_unknown"),
         (v1::ErrorCode::UnknownDevice, "unknown_device"),
         (v1::ErrorCode::StaleTimestamp, "stale_timestamp"),
         (v1::ErrorCode::ReplayedRequest, "replayed_request"),
