@@ -9,3 +9,16 @@ description = "Ed25519 keys, request signing, and bundle verification for Korpus
 
 [lints]
 workspace = true
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = "3"
+getrandom = "0.3"
+hex = "0.4"
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
+sha2 = "0.10"
