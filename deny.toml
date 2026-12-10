@@ -1,0 +1,32 @@
+# cargo-deny policy for the korpus workspace (schema: cargo-deny 0.22.x).
+#
+# Advisories: fail the build when a dependency version has been yanked upstream.
+[advisories]
+version = 2
+yanked = "deny"
+
+# Licenses: dependency licenses we accept. The project's own terms are
+# AGPL-3.0-only and Apache-2.0 (see README).
+[licenses]
+version = 2
+confidence-threshold = 0.95
+allow = [
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+]
+
+# Bans: refuse wildcard requirements and surface duplicate versions early.
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+# Sources: only crates.io may supply code; no unknown registries or git remotes.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
