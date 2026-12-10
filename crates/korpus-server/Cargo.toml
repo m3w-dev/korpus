@@ -11,6 +11,7 @@ description = "Household server: enrollment, scan reporting, bundle hosting, and
 workspace = true
 
 [dependencies]
+askama = "0.16"
 axum = "0.8"
 axum-login = "0.19"
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-ring"] }

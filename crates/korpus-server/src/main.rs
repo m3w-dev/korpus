@@ -13,7 +13,7 @@ use std::time::Duration;
 use axum_server::tls_rustls::RustlsConfig;
 use clap::{Parser, Subcommand};
 use korpus_domain::shared::Clock;
-use korpus_server::app::{SystemClock, build_router};
+use korpus_server::app::{SystemClock, build_router_with_info};
 use korpus_server::store::Store;
 use korpus_server::tls::ensure_self_signed;
 
@@ -64,9 +64,16 @@ async fn serve(data_dir: PathBuf, bind: SocketAddr) -> Result<(), Box<dyn std::e
     let store = open_store(&data_dir).await?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let household = store.default_household(clock.now()).await?;
-    let router = build_router(store, Arc::clone(&clock)).await?;
 
     let tls = ensure_self_signed(&data_dir)?;
+    let router = build_router_with_info(
+        store,
+        Arc::clone(&clock),
+        format!("https://{bind}"),
+        tls.fingerprint.clone(),
+    )
+    .await?;
+
     install_crypto_provider();
     let config = RustlsConfig::from_pem(tls.cert_pem, tls.key_pem).await?;
 

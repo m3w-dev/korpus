@@ -345,8 +345,12 @@ async fn t_030_sign_in_success_and_wrong_password() {
         "an authenticated /admin request must succeed"
     );
     assert!(
-        body.contains("Signed in as admin"),
-        "the dashboard must name the signed-in admin, got: {body}"
+        body.contains("Devices"),
+        "the dashboard must render the Devices page, got: {body}"
+    );
+    assert!(
+        !body.contains("Signed in as"),
+        "the dashboard must not show the retired sign-in phrase, got: {body}"
     );
 
     let (csrf, pre) = sign_in_page(&app).await;

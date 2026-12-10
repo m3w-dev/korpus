@@ -16,16 +16,21 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use askama::Template;
 use axum::body::{Body, Bytes};
-use axum::extract::{FromRequestParts, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, request::Parts};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use axum_login::AuthManagerLayerBuilder;
 use korpus_crypto::{Signature, decode_public_key, verify_request};
-use korpus_domain::fleet::Heartbeat;
-use korpus_domain::shared::{Clock, DeviceId, Timestamp};
+use korpus_domain::fleet::{Device, Heartbeat};
+use korpus_domain::shared::{Clock, DeviceId, HouseholdId, Timestamp};
+use korpus_domain::telemetry::{
+    DeviceSnapshot, DeviceStatus, HouseholdStatus, StatusThresholds, device_status,
+    household_status,
+};
 use korpus_proto::PROTOCOL_VERSION;
 use korpus_proto::v1::{
     EnrollmentRequest, EnrollmentResponse, ErrorBody, ErrorCode, HEADER_DEVICE_ID,
@@ -40,6 +45,7 @@ use tower_sessions::{Expiry, Session, SessionManagerLayer};
 use tower_sessions_sqlx_store::SqliteStore;
 
 use crate::auth::{AdminBackend, AdminSession, AdminUser, Credentials};
+use crate::dashboard::{DashboardView, DeviceCounts, DeviceRow, SignInView};
 use crate::store::{Store, StoreError};
 
 /// Cookie name used for the administrative session.
@@ -47,6 +53,19 @@ const SESSION_COOKIE_NAME: &str = "korpus_session";
 
 /// Session key holding the per-session CSRF token.
 const CSRF_KEY: &str = "csrf";
+
+/// Session key holding a one-shot message for the dashboard.
+const FLASH_KEY: &str = "flash";
+
+/// How long a setup code stays valid, in seconds.
+const SETUP_CODE_TTL_SECS: i64 = 900;
+
+/// Characters in a setup code.
+const SETUP_CODE_LEN: usize = 10;
+
+/// Unambiguous alphabet for setup codes: Crockford base32, without `I`, `L`,
+/// `O`, or `U`.
+const SETUP_CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// Session key holding the instant the user authenticated.
 const AUTHENTICATED_AT_KEY: &str = "authenticated_at";
@@ -121,14 +140,23 @@ impl IntoResponse for AppError {
     }
 }
 
-/// State shared by the handlers: the store and the injected time source.
+/// State shared by the handlers: the store, the injected time source, and the
+/// household-facing details the dashboard renders.
 #[derive(Clone)]
 struct AppState {
     store: Store,
     clock: Arc<dyn Clock>,
+    household_id: HouseholdId,
+    server_address: String,
+    server_fingerprint: String,
 }
 
-/// Builds the application router, applying the session-store schema first.
+/// Builds the application router with the supplied household details.
+///
+/// This is the general constructor used by the executable, which knows the
+/// listener address and the pinned certificate fingerprint. The convenience
+/// [`build_router`] delegates here with those values left empty, which is what
+/// tests need.
 ///
 /// Every administrative route is protected by `FreshAdminSession`, which
 /// combines the `axum-login` session with the absolute expiry check. The
@@ -139,9 +167,19 @@ struct AppState {
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] when the session store schema cannot be migrated or the
-/// sign-in governor configuration is invalid.
-pub async fn build_router(store: Store, clock: Arc<dyn Clock>) -> Result<axum::Router, AppError> {
+/// Returns [`AppError`] when the household cannot be resolved, the session store
+/// schema cannot be migrated, or the sign-in governor configuration is invalid.
+pub async fn build_router_with_info(
+    store: Store,
+    clock: Arc<dyn Clock>,
+    server_address: String,
+    server_fingerprint: String,
+) -> Result<axum::Router, AppError> {
+    let household_id = store
+        .default_household(clock.now())
+        .await
+        .map_err(|error| AppError::new("resolving the household failed", error))?;
+
     let session_store = SqliteStore::new(store.pool().clone());
     session_store
         .migrate()
@@ -157,7 +195,13 @@ pub async fn build_router(store: Store, clock: Arc<dyn Clock>) -> Result<axum::R
 
     let backend = AdminBackend::new(store.clone(), Arc::clone(&clock));
     let auth_layer = AuthManagerLayerBuilder::new(backend, session_layer).build();
-    let state = AppState { store, clock };
+    let state = AppState {
+        store,
+        clock,
+        household_id,
+        server_address,
+        server_fingerprint,
+    };
 
     let mut governor_builder = GovernorConfigBuilder::default();
     let governor_config = governor_builder
@@ -180,8 +224,23 @@ pub async fn build_router(store: Store, clock: Arc<dyn Clock>) -> Result<axum::R
         .route("/sign-in", sign_in_routes)
         .route("/sign-out", post(sign_out))
         .route("/admin", get(admin))
+        .route("/setup-codes", post(create_setup_code))
+        .route("/devices/{id}/revoke", post(revoke_device_route))
         .layer(auth_layer)
         .with_state(state))
+}
+
+/// Builds the application router, applying the session-store schema first.
+///
+/// This convenience wrapper is what tests and embedders use; it delegates to
+/// [`build_router_with_info`] with empty server details.
+///
+/// # Errors
+///
+/// Returns [`AppError`] when the household cannot be resolved, the session store
+/// schema cannot be migrated, or the sign-in governor configuration is invalid.
+pub async fn build_router(store: Store, clock: Arc<dyn Clock>) -> Result<axum::Router, AppError> {
+    build_router_with_info(store, clock, String::new(), String::new()).await
 }
 
 /// Enrolls a device by consuming a single-use setup code.
@@ -384,25 +443,31 @@ struct SignInForm {
     csrf: Option<String>,
 }
 
-/// Renders the sign-in page, establishing the CSRF token in the session.
-async fn sign_in_page(session: Session) -> Result<Html<String>, AppError> {
-    let csrf = match session
-        .get::<String>(CSRF_KEY)
-        .await
-        .map_err(|error| AppError::new("reading the csrf token failed", error))?
-    {
-        Some(token) => token,
-        None => {
-            let token = csrf_token()?;
-            session
-                .insert(CSRF_KEY, token.clone())
-                .await
-                .map_err(|error| AppError::new("storing the csrf token failed", error))?;
-            token
-        }
-    };
+/// A form whose only field is the session's CSRF token.
+#[derive(Debug, Deserialize)]
+struct CsrfForm {
+    csrf: Option<String>,
+}
 
-    Ok(Html(render_sign_in(&csrf)))
+/// The optional error code carried by the sign-in page's query string.
+#[derive(Debug, Deserialize)]
+struct SignInQuery {
+    error: Option<String>,
+}
+
+/// Renders the sign-in page, establishing the CSRF token in the session.
+async fn sign_in_page(
+    session: Session,
+    Query(query): Query<SignInQuery>,
+) -> Result<Html<String>, AppError> {
+    let csrf_token = session_csrf(&session).await?;
+    let error = match query.error.as_deref() {
+        Some("1") => Some("That username or password didn't work.".to_owned()),
+        Some("locked") => Some("Too many tries. Wait 15 minutes and try again.".to_owned()),
+        _ => None,
+    };
+    let view = SignInView { csrf_token, error };
+    render(&view)
 }
 
 /// Verifies the CSRF token, authenticates the credentials, and rotates the
@@ -413,16 +478,13 @@ async fn sign_in(
     session: Session,
     Form(form): Form<SignInForm>,
 ) -> Result<Response, AppError> {
-    let expected = session
-        .get::<String>(CSRF_KEY)
-        .await
-        .map_err(|error| AppError::new("reading the csrf token failed", error))?;
-    if form.csrf.as_deref() != expected.as_deref() {
+    if !csrf_matches(&session, form.csrf.as_deref()).await? {
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
 
+    let username = form.username;
     let credentials = Credentials {
-        username: form.username,
+        username: username.clone(),
         password: form.password,
     };
     let user = auth_session
@@ -431,7 +493,17 @@ async fn sign_in(
         .map_err(|error| AppError::new("authenticating the administrator failed", error))?;
 
     let Some(user) = user else {
-        return Ok(Redirect::to("/sign-in?error=1").into_response());
+        let locked = state
+            .store
+            .is_locked(&username, state.clock.now())
+            .await
+            .map_err(|error| AppError::new("reading the lock state failed", error))?;
+        let target = if locked {
+            "/sign-in?error=locked"
+        } else {
+            "/sign-in?error=1"
+        };
+        return Ok(Redirect::to(target).into_response());
     };
 
     auth_session
@@ -464,16 +536,258 @@ async fn sign_out(auth_session: AdminSession) -> Result<Redirect, AppError> {
 }
 
 /// The protected dashboard entry point.
-async fn admin(fresh: FreshAdminSession) -> Html<String> {
-    let username = escape_html(fresh.user.username());
-    Html(format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <title>Korpus dashboard</title></head><body><main>\
-         <p>Signed in as {username}</p>\
-         <form method=\"post\" action=\"/sign-out\">\
-         <button type=\"submit\">Sign out</button></form>\
-         </main></body></html>"
+async fn admin(
+    State(state): State<AppState>,
+    _fresh: FreshAdminSession,
+    session: Session,
+) -> Result<Response, AppError> {
+    render_dashboard(&state, &session, None).await
+}
+
+/// Issues a single-use setup code and shows it once on the dashboard.
+async fn create_setup_code(
+    State(state): State<AppState>,
+    fresh: FreshAdminSession,
+    session: Session,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    if !csrf_matches(&session, form.csrf.as_deref()).await? {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+
+    let code = generate_setup_code()?;
+    let now = state.clock.now();
+    state
+        .store
+        .issue_enrollment_token(
+            state.household_id,
+            &code,
+            now,
+            SETUP_CODE_TTL_SECS,
+            fresh.user.username(),
+        )
+        .await
+        .map_err(|error| AppError::new("issuing the setup code failed", error))?;
+
+    render_dashboard(&state, &session, Some(code)).await
+}
+
+/// Revokes a device, records a flash message, and returns to the dashboard.
+async fn revoke_device_route(
+    State(state): State<AppState>,
+    fresh: FreshAdminSession,
+    session: Session,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    if !csrf_matches(&session, form.csrf.as_deref()).await? {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+
+    let Some(device_id) = parse_device_id(&id) else {
+        return Ok(StatusCode::BAD_REQUEST.into_response());
+    };
+
+    match state
+        .store
+        .revoke_device(device_id, state.clock.now(), fresh.user.username())
+        .await
+    {
+        Ok(_) => {
+            session
+                .insert(FLASH_KEY, "Device removed.")
+                .await
+                .map_err(|error| AppError::new("storing the flash message failed", error))?;
+            Ok(Redirect::to("/admin").into_response())
+        }
+        Err(StoreError::DeviceUnknown) => Ok(StatusCode::NOT_FOUND.into_response()),
+        Err(error) => Err(AppError::new("revoking the device failed", error)),
+    }
+}
+
+/// Loads the household's devices and renders the dashboard.
+async fn render_dashboard(
+    state: &AppState,
+    session: &Session,
+    issued_code: Option<String>,
+) -> Result<Response, AppError> {
+    let now = state.clock.now();
+    let devices = state
+        .store
+        .list_devices(state.household_id)
+        .await
+        .map_err(|error| AppError::new("listing the household devices failed", error))?;
+
+    let thresholds = StatusThresholds::default();
+    let snapshots: Vec<DeviceSnapshot> = devices.iter().map(snapshot_of).collect();
+    let household_status = household_status(&snapshots, now, &thresholds)
+        .map(household_phrase)
+        .unwrap_or_default()
+        .to_owned();
+
+    let mut device_counts = DeviceCounts::default();
+    let mut rows = Vec::with_capacity(devices.len());
+    for device in &devices {
+        let snapshot = snapshot_of(device);
+        let status = device_status(&snapshot, now, &thresholds);
+        match status {
+            Some(DeviceStatus::Protected) => device_counts.protected += 1,
+            Some(DeviceStatus::NeedsAttention) => device_counts.needs_attention += 1,
+            Some(DeviceStatus::ActionNeeded) => device_counts.action_needed += 1,
+            None => {}
+        }
+
+        let is_removed = device.is_revoked();
+        rows.push(DeviceRow {
+            name: device.name().to_owned(),
+            status_phrase: status.map_or("Removed", device_phrase).to_owned(),
+            last_seen_phrase: last_seen_phrase(device.last_seen_at(), now),
+            is_removed,
+            revoke_action: (!is_removed)
+                .then(|| format!("/devices/{}/revoke", hex::encode(device.id().as_bytes()))),
+        });
+    }
+
+    let csrf_token = session_csrf(session).await?;
+    let flash = session
+        .remove::<String>(FLASH_KEY)
+        .await
+        .map_err(|error| AppError::new("reading the flash message failed", error))?;
+
+    let view = DashboardView {
+        household_status,
+        device_counts,
+        devices: rows,
+        issued_code,
+        server_address: state.server_address.clone(),
+        server_fingerprint: state.server_fingerprint.clone(),
+        csrf_token,
+        flash,
+        error: None,
+    };
+    Ok(render(&view)?.into_response())
+}
+
+/// Builds the status snapshot the domain evaluates for one device.
+fn snapshot_of(device: &Device) -> DeviceSnapshot {
+    DeviceSnapshot {
+        device_id: device.id(),
+        name: device.name().to_owned(),
+        revoked: device.is_revoked(),
+        last_seen_at: device.last_seen_at(),
+        last_scan_at: None,
+        last_update_at: None,
+        has_open_action_needed_alert: false,
+        has_open_alert: false,
+    }
+}
+
+/// Maps a derived device status to the household-facing phrase.
+fn device_phrase(status: DeviceStatus) -> &'static str {
+    match status {
+        DeviceStatus::Protected => "Protected",
+        DeviceStatus::NeedsAttention => "Needs attention",
+        DeviceStatus::ActionNeeded => "Action needed",
+    }
+}
+
+/// Maps a derived household status to the household-facing phrase.
+fn household_phrase(status: HouseholdStatus) -> &'static str {
+    match status {
+        HouseholdStatus::Protected => "Protected",
+        HouseholdStatus::NeedsAttention => "Needs attention",
+        HouseholdStatus::ActionNeeded => "Action needed",
+    }
+}
+
+/// Describes when a device last reported, in household language.
+fn last_seen_phrase(last_seen_at: Option<Timestamp>, now: Timestamp) -> String {
+    let Some(last_seen_at) = last_seen_at else {
+        return "Not yet".to_owned();
+    };
+    let age = now.as_secs().saturating_sub(last_seen_at.as_secs());
+    match age {
+        age if age < 60 => "Last seen just now".to_owned(),
+        age if age < 3_600 => {
+            let minutes = age / 60;
+            if minutes == 1 {
+                "Last seen 1 minute ago".to_owned()
+            } else {
+                format!("Last seen {minutes} minutes ago")
+            }
+        }
+        age if age < 86_400 => {
+            let hours = age / 3_600;
+            if hours == 1 {
+                "Last seen 1 hour ago".to_owned()
+            } else {
+                format!("Last seen {hours} hours ago")
+            }
+        }
+        age => {
+            let days = age / 86_400;
+            if days == 1 {
+                "Last seen 1 day ago".to_owned()
+            } else {
+                format!("Last seen {days} days ago")
+            }
+        }
+    }
+}
+
+/// Parses a 16-byte hexadecimal device id from a path segment.
+fn parse_device_id(encoded: &str) -> Option<DeviceId> {
+    let mut bytes = [0u8; 16];
+    hex::decode_to_slice(encoded, &mut bytes).ok()?;
+    Some(DeviceId::from_bytes(bytes))
+}
+
+/// Generates a short setup code from the unambiguous alphabet.
+fn generate_setup_code() -> Result<String, AppError> {
+    let mut bytes = [0u8; SETUP_CODE_LEN];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| AppError::new("generating a setup code failed", error))?;
+    Ok(bytes
+        .iter()
+        .map(|byte| char::from(SETUP_CODE_ALPHABET[usize::from(byte & 0x1f)]))
+        .collect())
+}
+
+/// Returns the session's CSRF token, creating one when absent.
+async fn session_csrf(session: &Session) -> Result<String, AppError> {
+    if let Some(token) = session
+        .get::<String>(CSRF_KEY)
+        .await
+        .map_err(|error| AppError::new("reading the csrf token failed", error))?
+    {
+        return Ok(token);
+    }
+
+    let token = csrf_token()?;
+    session
+        .insert(CSRF_KEY, token.clone())
+        .await
+        .map_err(|error| AppError::new("storing the csrf token failed", error))?;
+    Ok(token)
+}
+
+/// Returns whether `submitted` matches the session's CSRF token.
+async fn csrf_matches(session: &Session, submitted: Option<&str>) -> Result<bool, AppError> {
+    let expected = session
+        .get::<String>(CSRF_KEY)
+        .await
+        .map_err(|error| AppError::new("reading the csrf token failed", error))?;
+    Ok(matches!(
+        (submitted, expected.as_deref()),
+        (Some(submitted), Some(expected)) if submitted == expected
     ))
+}
+
+/// Renders an askama template, mapping failures to an application error.
+fn render<T: Template>(view: &T) -> Result<Html<String>, AppError> {
+    view.render()
+        .map(Html)
+        .map_err(|error| AppError::new("rendering the page failed", error))
 }
 
 /// An authenticated administrator whose absolute session lifetime has not
@@ -537,35 +851,4 @@ fn csrf_token() -> Result<String, AppError> {
     getrandom::fill(&mut bytes)
         .map_err(|error| AppError::new("generating a csrf token failed", error))?;
     Ok(hex::encode(bytes))
-}
-
-/// Renders the minimal sign-in form.
-fn render_sign_in(csrf: &str) -> String {
-    format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <title>Sign in</title></head><body><main><h1>Sign in</h1>\
-         <form method=\"post\" action=\"/sign-in\">\
-         <label>Username <input name=\"username\" autocomplete=\"username\"></label>\
-         <label>Password <input type=\"password\" name=\"password\" \
-         autocomplete=\"current-password\"></label>\
-         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-         <button type=\"submit\">Sign in</button>\
-         </form></main></body></html>"
-    )
-}
-
-/// Escapes text for inclusion in HTML element content or quoted attributes.
-fn escape_html(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            other => escaped.push(other),
-        }
-    }
-    escaped
 }
