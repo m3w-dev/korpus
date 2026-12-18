@@ -9,7 +9,6 @@
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use korpus_crypto::{DeviceKeyPair, encode_public_key, sign_request};
@@ -344,6 +343,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), AgentError> {
 
     #[cfg(unix)]
     {
+        use std::io::Write as _;
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
         let mut file = fs::OpenOptions::new()
