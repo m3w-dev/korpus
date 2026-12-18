@@ -1,1 +1,14 @@
 //! Household server: enrollment, scan reporting, bundle hosting, and dashboard.
+//!
+//! This crate is the imperative shell. [`store`] is its SQLite adapter for the
+//! Fleet context: it persists households, single-use enrollment tokens,
+//! enrolled devices, heartbeats, and the append-only audit trail. [`auth`]
+//! verifies administrator credentials and enforces lockout, while [`app`]
+//! builds the HTTP router and its session-backed access control. [`tls`]
+//! prepares and persists the self-signed identity the listener presents.
+
+pub mod app;
+pub mod auth;
+pub mod dashboard;
+pub mod store;
+pub mod tls;

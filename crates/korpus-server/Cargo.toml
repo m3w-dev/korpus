@@ -9,3 +9,44 @@ description = "Household server: enrollment, scan reporting, bundle hosting, and
 
 [lints]
 workspace = true
+
+[dependencies]
+askama = "0.16"
+axum = "0.8"
+axum-login = "0.19"
+axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-ring"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.3"
+hex = "0.4"
+korpus-crypto = { version = "0.1.0", path = "../korpus-crypto" }
+korpus-domain = { version = "0.1.0", path = "../korpus-domain" }
+korpus-proto = { version = "0.1.0", path = "../korpus-proto" }
+password-auth = "2"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# `macros` is required for `sqlx::migrate!`; the `migrate` feature alone only
+# exposes the runtime `Migrator`.
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+time = "0.3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "signal", "time"] }
+tower = "0.5"
+tower-sessions = "0.15"
+tower-sessions-sqlx-store = { version = "0.16", features = ["sqlite"] }
+tower_governor = { version = "0.8", default-features = false, features = ["axum"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+tempfile = "3"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate"] }
+# `tower` keeps `util` for `ServiceExt::oneshot`; the library dependency does
+# not need it.
+tower = { version = "0.5", features = ["util"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "ring"] }
+http-body-util = "0.1"
+bytes = "1"

@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Korpus{% endblock %}</title>
+  <style>
+    :root {
+      --page: #f4f5f2;
+      --surface: #ffffff;
+      --text: #1b1f23;
+      --muted: #4d5358;
+      --border: #9aa0a6;
+      --border-strong: #5f666c;
+      --accent: #0b4f6c;
+      --accent-hover: #083a50;
+      --on-accent: #ffffff;
+      --focus: #a33b00;
+      --danger: #8a1c1c;
+      --danger-bg: #fff1f1;
+      --notice-bg: #eef6f9;
+      --radius: 0.6rem;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+    }
+
+    body {
+      margin: 0;
+      background: var(--page);
+      color: var(--text);
+    }
+
+    main {
+      width: min(100% - 2rem, 62rem);
+      margin-inline: auto;
+      padding-block: clamp(1.25rem, 5vw, 3rem);
+    }
+
+    h1,
+    h2 {
+      line-height: 1.2;
+      margin: 0 0 0.75rem;
+    }
+
+    h1 {
+      font-size: clamp(1.75rem, 4vw, 2.4rem);
+    }
+
+    h2 {
+      font-size: clamp(1.25rem, 2.5vw, 1.6rem);
+    }
+
+    p {
+      margin: 0 0 1rem;
+    }
+
+    a {
+      color: var(--accent);
+    }
+
+    button,
+    input {
+      font: inherit;
+    }
+
+    button {
+      background: var(--accent);
+      color: var(--on-accent);
+      border: 2px solid transparent;
+      border-radius: 0.45rem;
+      padding: 0.6rem 1rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    button:hover {
+      background: var(--accent-hover);
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    summary:focus-visible,
+    a:focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    label {
+      display: block;
+      font-weight: 700;
+      margin-bottom: 0.3rem;
+    }
+
+    input {
+      width: 100%;
+      padding: 0.55rem 0.65rem;
+      border: 2px solid var(--border-strong);
+      border-radius: 0.35rem;
+      background: var(--surface);
+      color: var(--text);
+    }
+
+    .field {
+      margin-bottom: 1rem;
+    }
+
+    .page-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 1rem;
+      margin-bottom: 1.25rem;
+    }
+
+    .page-header h1 {
+      margin-bottom: 0.4rem;
+    }
+
+    .page-header form {
+      margin: 0;
+    }
+
+    .messages {
+      display: grid;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+    }
+
+    .message {
+      margin: 0;
+      padding: 0.7rem 0.9rem;
+      border: 1px solid var(--border);
+      border-left: 5px solid var(--accent);
+      border-radius: 0.35rem;
+      background: var(--notice-bg);
+    }
+
+    .message-error {
+      border-color: var(--danger);
+      border-left-color: var(--danger);
+      background: var(--danger-bg);
+      color: var(--danger);
+    }
+
+    .counts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      list-style: none;
+      margin: 0 0 1.5rem;
+      padding: 0;
+    }
+
+    .counts li {
+      padding: 0.35rem 0.75rem;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--surface);
+      font-weight: 600;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--surface);
+    }
+
+    caption {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    th,
+    td {
+      padding: 0.75rem;
+      text-align: left;
+      vertical-align: top;
+      border-bottom: 1px solid var(--border);
+    }
+
+    th {
+      color: var(--muted);
+      font-size: 0.9rem;
+      letter-spacing: 0.03em;
+    }
+
+    tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .device-name {
+      font-weight: 700;
+      overflow-wrap: anywhere;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.6rem;
+      border: 1.5px solid var(--border-strong);
+      border-radius: 999px;
+      background: var(--surface);
+      font-weight: 700;
+    }
+
+    .badge[data-status="Protected"] {
+      border-color: #1c6b37;
+    }
+
+    .badge[data-status="Needs attention"] {
+      border-color: #8a5a00;
+    }
+
+    .badge[data-status="Action needed"] {
+      border-color: #8a1c1c;
+    }
+
+    .badge-removed {
+      color: var(--muted);
+      border-color: var(--border);
+    }
+
+    .is-removed .device-name {
+      color: var(--muted);
+    }
+
+    .remove {
+      margin-top: 0.5rem;
+    }
+
+    .remove summary {
+      width: fit-content;
+      color: var(--danger);
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .remove p {
+      margin: 0.6rem 0;
+    }
+
+    .remove form {
+      margin: 0;
+    }
+
+    .remove button {
+      background: var(--danger);
+    }
+
+    .remove button:hover {
+      background: #651414;
+    }
+
+    .panel {
+      margin-top: 1.5rem;
+      padding: clamp(1rem, 3vw, 1.5rem);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+    }
+
+    .panel form {
+      margin: 0;
+    }
+
+    .setup-code {
+      margin-bottom: 1rem;
+      padding: 0.9rem;
+      border: 1px solid var(--border);
+      border-radius: 0.4rem;
+      background: #f8faf9;
+    }
+
+    .setup-code p:last-child {
+      margin-bottom: 0;
+    }
+
+    .field-label {
+      font-weight: 700;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.95em;
+    }
+
+    .code-inline {
+      display: inline-block;
+      padding: 0.1rem 0.35rem;
+      border: 1px solid var(--border);
+      border-radius: 0.25rem;
+      background: var(--surface);
+      overflow-wrap: anywhere;
+    }
+
+    pre {
+      overflow-x: auto;
+      margin: 0 0 1rem;
+      padding: 0.8rem;
+      border-radius: 0.35rem;
+      background: #1b1f23;
+      color: #f5f7f8;
+    }
+
+    pre code {
+      color: inherit;
+    }
+
+    .signin-card {
+      max-width: 28rem;
+      margin: clamp(1rem, 8vh, 5rem) auto 0;
+      padding: clamp(1.25rem, 5vw, 2rem);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+    }
+
+    .signin-card h1 {
+      margin-bottom: 1.25rem;
+    }
+
+    .signin-card .message {
+      margin-bottom: 1rem;
+    }
+
+    .signin-card button {
+      width: 100%;
+    }
+
+    @media (max-width: 42rem) {
+      main {
+        width: min(100% - 1rem, 62rem);
+        padding-block: 1rem;
+      }
+
+      .page-header {
+        flex-direction: column;
+        align-items: stretch;
+      }
+
+      .page-header form button {
+        width: 100%;
+      }
+
+      table,
+      tbody,
+      tr,
+      td {
+        display: block;
+      }
+
+      thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        clip-path: inset(50%);
+        white-space: nowrap;
+        border: 0;
+      }
+
+      tbody tr {
+        margin-bottom: 0.75rem;
+        padding: 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: var(--surface);
+      }
+
+      tbody tr:last-child {
+        margin-bottom: 0;
+      }
+
+      td {
+        padding: 0.35rem 0;
+        border: 0;
+      }
+
+      td::before {
+        display: block;
+        content: attr(data-label);
+        color: var(--muted);
+        font-size: 0.8rem;
+        font-weight: 700;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>
