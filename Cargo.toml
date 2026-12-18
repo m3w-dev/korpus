@@ -21,3 +21,22 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+
+[workspace.dependencies]
+base64 = "0.22"
+getrandom = "0.3"
+hex = "0.4"
+korpus-crypto = { version = "0.1.0", path = "crates/korpus-crypto" }
+korpus-domain = { version = "0.1.0", path = "crates/korpus-domain" }
+korpus-proto = { version = "0.1.0", path = "crates/korpus-proto" }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = "1"
