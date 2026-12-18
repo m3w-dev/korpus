@@ -17,7 +17,8 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use korpus_agent::{
-    AgentPaths, Transport, TransportError, TransportResponse, enroll, heartbeat_once, load_config,
+    AgentError, AgentPaths, Transport, TransportError, TransportResponse, enroll, heartbeat_once,
+    load_config,
 };
 use korpus_crypto::{CertificatePin, PinnedCertVerifier};
 
@@ -121,6 +122,12 @@ async fn run_command(data_dir: PathBuf) -> Result<(), String> {
         let now = unix_time();
         if let Err(error) = heartbeat_once(&paths, &config, &transport, now).await {
             eprintln!("{}", error.user_message());
+            if matches!(
+                &error,
+                AgentError::DeviceRevoked | AgentError::UnknownDevice
+            ) {
+                return Ok(());
+            }
         }
         tokio::time::sleep(HEARTBEAT_INTERVAL).await;
     }
@@ -209,10 +216,9 @@ impl Transport for HyperTransport {
         let request = builder
             .body(Full::new(Bytes::from(body)))
             .map_err(|error| TransportError::new(error.to_string()))?;
-        let response = self
-            .client
-            .request(request)
+        let response = tokio::time::timeout(Duration::from_secs(10), self.client.request(request))
             .await
+            .map_err(|_| TransportError::new("the request timed out"))?
             .map_err(|error| TransportError::new(error.to_string()))?;
         let status = response.status().as_u16();
         let body = response

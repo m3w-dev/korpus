@@ -138,7 +138,7 @@ fn t_010e_unknown_fields_tolerated() {
     );
 }
 
-/// T-010f version constants and header names.
+/// T-010f version constants, header names, and signed-request constants.
 #[test]
 fn t_010f_version_constants_and_headers() {
     assert_eq!(PROTOCOL_VERSION, 1u16);
@@ -146,4 +146,14 @@ fn t_010f_version_constants_and_headers() {
     assert_eq!(v1::HEADER_DEVICE_ID, "x-korpus-device");
     assert_eq!(v1::HEADER_TIMESTAMP, "x-korpus-timestamp");
     assert_eq!(v1::HEADER_SIGNATURE, "x-korpus-signature");
+    assert_eq!(
+        v1::SIGNED_METHOD,
+        "POST",
+        "signed device requests must bind the POST method"
+    );
+    assert_eq!(
+        v1::HEARTBEAT_PATH,
+        "/v1/heartbeat",
+        "signed heartbeats must bind the /v1/heartbeat path"
+    );
 }

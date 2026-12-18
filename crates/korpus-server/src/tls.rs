@@ -45,8 +45,8 @@ pub struct ServerTls {
 /// # Errors
 ///
 /// Returns [`TlsError`] when the directory or persisted files cannot be read or
-/// written, when certificate generation fails, or when a loaded certificate is
-/// not a valid PEM document.
+/// written, when certificate generation fails, or when a loaded certificate or
+/// private key is not valid TLS material.
 pub fn ensure_self_signed(data_dir: &Path) -> Result<ServerTls, TlsError> {
     std::fs::create_dir_all(data_dir).map_err(TlsError::Io)?;
 
@@ -57,6 +57,11 @@ pub fn ensure_self_signed(data_dir: &Path) -> Result<ServerTls, TlsError> {
         let cert_pem = std::fs::read(&cert_path).map_err(TlsError::Io)?;
         let key_pem = std::fs::read(&key_path).map_err(TlsError::Io)?;
         let fingerprint = fingerprint(&cert_pem)?;
+        let key_text = std::str::from_utf8(&key_pem)
+            .map_err(|_| TlsError::InvalidCertificate("the private key PEM is not valid UTF-8"))?;
+        rcgen::KeyPair::from_pem(key_text).map_err(|_| {
+            TlsError::InvalidCertificate("the private key PEM is not a valid private key")
+        })?;
         return Ok(ServerTls {
             cert_pem,
             key_pem,
@@ -90,7 +95,7 @@ pub enum TlsError {
     Io(std::io::Error),
     /// Generating the self-signed certificate failed.
     Certificate(rcgen::Error),
-    /// A persisted certificate is malformed.
+    /// A persisted certificate or private key is malformed.
     InvalidCertificate(&'static str),
 }
 
@@ -105,7 +110,7 @@ impl fmt::Display for TlsError {
                 )
             }
             Self::InvalidCertificate(detail) => {
-                write!(formatter, "stored certificate is invalid: {detail}")
+                write!(formatter, "stored TLS material is invalid: {detail}")
             }
         }
     }

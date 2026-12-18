@@ -124,6 +124,18 @@ fn bad_request(code: ErrorCode, message: &str) -> TransportResponse {
     }
 }
 
+/// A 401 reply carrying an [`ErrorBody`] with `code` and `message`.
+fn unauthorized(code: ErrorCode, message: &str) -> TransportResponse {
+    TransportResponse {
+        status: 401,
+        body: serde_json::to_vec(&ErrorBody {
+            code,
+            message: message.to_owned(),
+        })
+        .expect("serialize the error body"),
+    }
+}
+
 /// Decodes exactly `N` bytes of hexadecimal.
 fn hex_decode<const N: usize>(text: &str) -> [u8; N] {
     assert_eq!(text.len(), N * 2, "hex input must encode exactly {N} bytes");
@@ -381,5 +393,54 @@ async fn t_018e_heartbeat_is_signed_and_sent() {
             &signature,
         ),
         "the heartbeat signature must verify over the exact body bytes"
+    );
+}
+
+// T-018f: a heartbeat refused because the device was removed or is unknown is
+// reported with a specific, plain-language message so the household member
+// knows to ask the admin to add the device again.
+#[tokio::test]
+async fn t_018f_heartbeat_reports_revoked_and_unknown_device() {
+    let dir = TempDir::new().expect("create the data directory");
+    let paths = AgentPaths::new(dir.path().to_path_buf());
+    let config = AgentConfig {
+        server: SERVER.to_owned(),
+        pin: PIN.to_owned(),
+        device_id: DEVICE_ID.to_owned(),
+        name: NAME.to_owned(),
+    };
+    save_config(&paths, &config).expect("persist the config");
+    std::fs::write(dir.path().join("device.key"), SEED).expect("persist the device seed");
+
+    let revoked_transport = FakeTransport::responding(unauthorized(
+        ErrorCode::DeviceRevoked,
+        "the device has been revoked",
+    ));
+    let revoked = heartbeat_once(&paths, &config, &revoked_transport, NOW)
+        .await
+        .expect_err("a revoked device heartbeat must fail");
+    assert!(
+        matches!(&revoked, AgentError::DeviceRevoked),
+        "a revoked device must map to DeviceRevoked, got {revoked:?}"
+    );
+    assert_eq!(
+        revoked.user_message(),
+        "This device was removed. Ask the household admin to add it again."
+    );
+
+    let unknown_transport = FakeTransport::responding(unauthorized(
+        ErrorCode::UnknownDevice,
+        "the device is unknown",
+    ));
+    let unknown = heartbeat_once(&paths, &config, &unknown_transport, NOW)
+        .await
+        .expect_err("an unknown device heartbeat must fail");
+    assert!(
+        matches!(&unknown, AgentError::UnknownDevice),
+        "an unknown device must map to UnknownDevice, got {unknown:?}"
+    );
+    assert_eq!(
+        unknown.user_message(),
+        "This device is not registered. Ask the household admin to add it again."
     );
 }

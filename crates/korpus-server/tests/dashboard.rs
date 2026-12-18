@@ -506,8 +506,9 @@ async fn t_017_dashboard_copy_and_empty_state() {
     assert_no_internal_terms(&body);
 }
 
-// T-021: creating a setup code renders the code and the enrollment command, and
-// a missing or mismatched CSRF token is refused.
+// T-021: creating a setup code redirects to the dashboard, which shows the
+// code and enrollment command once; a later dashboard load no longer shows
+// them, and a missing or mismatched CSRF token is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_021_setup_code_issue_and_csrf() {
     let dir = TempDir::new().expect("create a temporary directory");
@@ -517,7 +518,7 @@ async fn t_021_setup_code_issue_and_csrf() {
     let session = sign_in(&app, USERNAME, PASSWORD).await;
     let csrf = csrf_for(&app, &session).await;
 
-    let (status, _, body) = call(
+    let (status, headers, body) = call(
         &app,
         post_form(
             "/setup-codes",
@@ -528,8 +529,20 @@ async fn t_021_setup_code_issue_and_csrf() {
     .await;
     assert_eq!(
         status,
+        StatusCode::SEE_OTHER,
+        "creating a setup code must redirect to the dashboard, got {status}: {body}"
+    );
+    assert_eq!(
+        location(&headers).as_deref(),
+        Some("/admin"),
+        "creating a setup code must redirect to /admin"
+    );
+
+    let (status, _, body) = call(&app, get_with_cookie("/admin", &session)).await;
+    assert_eq!(
+        status,
         StatusCode::OK,
-        "creating a setup code must render the dashboard, got {status}: {body}"
+        "the dashboard must render after creating a setup code, got {status}: {body}"
     );
 
     let code = extract_issued_code(&body);
@@ -552,6 +565,21 @@ async fn t_021_setup_code_issue_and_csrf() {
     assert!(
         main_content(&body).contains("This code works once. It expires in 15 minutes."),
         "the dashboard must state the code's one-use, fifteen-minute lifetime, got:\n{body}"
+    );
+
+    let (status, _, second_body) = call(&app, get_with_cookie("/admin", &session)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the dashboard must render again after the setup code was shown, got {status}: {second_body}"
+    );
+    assert!(
+        !second_body.contains(&code),
+        "a second dashboard load must not show the issued setup code again, got:\n{second_body}"
+    );
+    assert!(
+        !second_body.contains("korpus-agent enroll --server "),
+        "a second dashboard load must not show the issued enrollment command again, got:\n{second_body}"
     );
 
     let (status, _, _) = call(
@@ -578,6 +606,64 @@ async fn t_021_setup_code_issue_and_csrf() {
         status,
         StatusCode::FORBIDDEN,
         "a setup-code request with a mismatched csrf token must be 403"
+    );
+}
+
+// T-040: signing out requires the session's CSRF token; without it the session
+// stays authenticated, and with it the session is ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_040_sign_out_requires_csrf_and_ends_the_session() {
+    let dir = TempDir::new().expect("create a temporary directory");
+    let store = seeded_store(&dir).await;
+    let clock = Arc::new(TestClock::new(NOW));
+    let app = build_app(&store, &clock).await;
+    let session = sign_in(&app, USERNAME, PASSWORD).await;
+    let csrf = csrf_for(&app, &session).await;
+
+    let (status, _, _) = call(&app, post_form("/sign-out", String::new(), Some(&session))).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "signing out without a csrf token must be 403"
+    );
+
+    let (status, _, _) = call(&app, get_with_cookie("/admin", &session)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a refused sign-out must leave the session authenticated"
+    );
+
+    let (status, headers, _) = call(
+        &app,
+        post_form(
+            "/sign-out",
+            format!("csrf={}", form_encode(&csrf)),
+            Some(&session),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SEE_OTHER,
+        "signing out with the session's csrf token must redirect"
+    );
+    assert_eq!(
+        location(&headers).as_deref(),
+        Some("/sign-in"),
+        "signing out must redirect to /sign-in"
+    );
+
+    let (status, headers, _) = call(&app, get_with_cookie("/admin", &session)).await;
+    assert_eq!(
+        status,
+        StatusCode::SEE_OTHER,
+        "after sign-out /admin must redirect"
+    );
+    assert_eq!(
+        location(&headers).as_deref(),
+        Some("/sign-in"),
+        "after sign-out /admin must redirect to /sign-in"
     );
 }
 

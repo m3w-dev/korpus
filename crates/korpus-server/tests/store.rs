@@ -7,9 +7,12 @@
 
 use std::sync::Arc;
 
+use axum_login::AuthnBackend;
 use korpus_domain::fleet::{Device, Heartbeat};
-use korpus_domain::shared::{DeviceId, HouseholdId, Timestamp};
+use korpus_domain::shared::{Clock, DeviceId, HouseholdId, Timestamp};
+use korpus_server::auth::{AdminBackend, Credentials};
 use korpus_server::store::{AuditEntry, Store, StoreError};
+use password_auth::generate_hash;
 use tempfile::TempDir;
 use tokio::sync::Barrier;
 
@@ -26,6 +29,21 @@ fn ts(secs: i64) -> Timestamp {
 
 fn household_id() -> HouseholdId {
     HouseholdId::from_bytes([1u8; 16])
+}
+
+fn other_household_id() -> HouseholdId {
+    HouseholdId::from_bytes([2u8; 16])
+}
+
+/// A clock that returns a fixed instant, for backend authentication tests.
+struct FixedClock {
+    now: Timestamp,
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        self.now
+    }
 }
 
 fn db_path(dir: &TempDir) -> String {
@@ -256,11 +274,11 @@ async fn t_021_enrollment_and_revocation_are_audited() {
     let device = enroll_laptop(&store).await;
 
     let first = store
-        .revoke_device(device.id(), ts(NOW + 1), "admin")
+        .revoke_device(household_id(), device.id(), ts(NOW + 1), "admin")
         .await
         .expect("revoke the device");
     let second = store
-        .revoke_device(device.id(), ts(NOW + 2), "admin")
+        .revoke_device(household_id(), device.id(), ts(NOW + 2), "admin")
         .await
         .expect("revoking an already-revoked device succeeds");
 
@@ -306,6 +324,72 @@ async fn t_021_enrollment_and_revocation_are_audited() {
     assert!(all_actions.contains(&"device_revoked"));
 }
 
+// T-038: revocation is household-scoped. A device enrolled in household A
+// cannot be revoked through household B; only the owning household can revoke
+// it and record the audit entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_038_revoke_is_household_scoped() {
+    let dir = TempDir::new().expect("create a temporary directory");
+    let store = setup_store(&dir).await;
+    store
+        .ensure_household(other_household_id(), ts(NOW))
+        .await
+        .expect("ensure the second household");
+    issue_token(&store).await;
+    let device = enroll_laptop(&store).await;
+
+    let foreign = store
+        .revoke_device(other_household_id(), device.id(), ts(NOW), "admin")
+        .await;
+    assert!(
+        matches!(foreign, Err(StoreError::DeviceUnknown)),
+        "revoking a device through another household must report DeviceUnknown, got {foreign:?}"
+    );
+
+    let still_active = store
+        .find_device(device.id())
+        .await
+        .expect("find the device after the foreign revoke")
+        .expect("the device still exists");
+    assert!(
+        !still_active.is_revoked(),
+        "a rejected household-scoped revoke must not revoke the device"
+    );
+    assert_eq!(still_active.revoked_at(), None);
+
+    let other_entries = store
+        .audit_entries(other_household_id())
+        .await
+        .expect("read the other household's audit trail");
+    assert!(
+        other_entries
+            .iter()
+            .all(|entry| entry.action != "device_revoked"),
+        "a rejected revoke must not write an audit entry in the other household"
+    );
+
+    let revoked = store
+        .revoke_device(household_id(), device.id(), ts(NOW + 1), "admin")
+        .await
+        .expect("revoke the device within its household");
+    assert!(revoked.is_revoked());
+    assert_eq!(revoked.revoked_at(), Some(ts(NOW + 1)));
+
+    let entries = store
+        .audit_entries(household_id())
+        .await
+        .expect("read the owning household's audit trail");
+    let revoked_entries: Vec<&AuditEntry> = entries
+        .iter()
+        .filter(|entry| entry.action == "device_revoked")
+        .collect();
+    assert_eq!(
+        revoked_entries.len(),
+        1,
+        "the owning household must record exactly one device_revoked audit entry"
+    );
+}
+
 // T-033: revocation is enforced at heartbeat time, not merely returned to a
 // caller that already holds a device.
 #[tokio::test(flavor = "multi_thread")]
@@ -316,7 +400,7 @@ async fn t_033_revocation_takes_effect_at_heartbeat_time() {
     let device = enroll_laptop(&store).await;
 
     store
-        .revoke_device(device.id(), ts(NOW + 1), "admin")
+        .revoke_device(household_id(), device.id(), ts(NOW + 1), "admin")
         .await
         .expect("revoke the device");
 
@@ -476,5 +560,130 @@ async fn t_036_heartbeat_is_ordered_and_device_scoped() {
     assert!(
         matches!(unknown, Err(StoreError::DeviceUnknown)),
         "a heartbeat for an unknown device must be reported as unknown"
+    );
+}
+
+// T-046: setup codes are matched case-insensitively and with surrounding
+// whitespace trimmed; an unrelated code is still rejected.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_046_setup_code_is_case_folded_and_trimmed() {
+    let dir = TempDir::new().expect("create a temporary directory");
+    let store = setup_store(&dir).await;
+
+    store
+        .issue_enrollment_token(household_id(), "ABCDE12345", ts(NOW), 900, "admin")
+        .await
+        .expect("issue the enrollment token");
+
+    let wrong = store
+        .enroll_with_token("ZZZZZ99999", "Wrong", &KEY, ts(NOW))
+        .await;
+    assert!(
+        matches!(wrong, Err(StoreError::TokenUnknown)),
+        "a different setup code must still be rejected, got {wrong:?}"
+    );
+
+    let enrolled = store
+        .enroll_with_token("abcde12345", "Laptop", &KEY, ts(NOW))
+        .await
+        .expect("a lowercase setup code must match the issued uppercase code");
+    assert_eq!(enrolled.name(), "Laptop");
+
+    store
+        .issue_enrollment_token(household_id(), "FGHIJ67890", ts(NOW), 900, "admin")
+        .await
+        .expect("issue a second enrollment token");
+    let trimmed = store
+        .enroll_with_token("  fghij67890  ", "Tablet", &[9u8; 32], ts(NOW))
+        .await
+        .expect("a case-folded, whitespace-padded setup code must match");
+    assert_eq!(trimmed.name(), "Tablet");
+}
+
+// T-047: an administrator disabled in the database cannot be found or
+// authenticated, and resetting the password re-enables the account.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_047_disabled_admin_cannot_authenticate_until_password_reset() {
+    const ADMIN_PASSWORD: &str = "correct horse battery staple";
+
+    let dir = TempDir::new().expect("create a temporary directory");
+    let store = setup_store(&dir).await;
+    store
+        .set_admin_password(
+            household_id(),
+            "admin",
+            &generate_hash(ADMIN_PASSWORD),
+            ts(NOW),
+        )
+        .await
+        .expect("seed the admin account");
+
+    let backend = AdminBackend::new(store.clone(), Arc::new(FixedClock { now: ts(NOW) }));
+
+    assert!(
+        store
+            .find_user_by_username("admin")
+            .await
+            .expect("find the enabled admin")
+            .is_some(),
+        "the seeded admin must exist before being disabled"
+    );
+
+    sqlx::query("UPDATE users SET disabled_at = 1 WHERE username = 'admin'")
+        .execute(store.pool())
+        .await
+        .expect("disable the admin account");
+
+    assert!(
+        store
+            .find_user_by_username("admin")
+            .await
+            .expect("look up the disabled admin")
+            .is_none(),
+        "a disabled admin must not be returned by find_user_by_username"
+    );
+
+    let authenticated = backend
+        .authenticate(Credentials {
+            username: "admin".to_owned(),
+            password: ADMIN_PASSWORD.to_owned(),
+        })
+        .await
+        .expect("authenticating a disabled admin must not surface an error");
+    assert!(
+        authenticated.is_none(),
+        "a disabled admin must not authenticate"
+    );
+
+    let new_password = "a completely different password";
+    store
+        .set_admin_password(
+            household_id(),
+            "admin",
+            &generate_hash(new_password),
+            ts(NOW + 1),
+        )
+        .await
+        .expect("reset the admin password");
+
+    assert!(
+        store
+            .find_user_by_username("admin")
+            .await
+            .expect("look up the re-enabled admin")
+            .is_some(),
+        "set_admin_password must re-enable a disabled admin"
+    );
+
+    let reenabled = backend
+        .authenticate(Credentials {
+            username: "admin".to_owned(),
+            password: new_password.to_owned(),
+        })
+        .await
+        .expect("authenticating a re-enabled admin must not surface an error");
+    assert!(
+        reenabled.is_some(),
+        "the re-enabled admin must authenticate with the new password"
     );
 }

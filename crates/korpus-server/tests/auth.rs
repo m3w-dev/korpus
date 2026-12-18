@@ -573,6 +573,166 @@ async fn t_027_lockout_and_no_user_enumeration() {
     );
 }
 
+// T-027b: once a lockout expires, the next wrong password starts a fresh
+// failure count and does not immediately re-lock the account; the correct
+// password then succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_027b_expired_lockout_does_not_relock_on_first_failure() {
+    let dir = TempDir::new().expect("create a temporary directory");
+    let store = seeded_store(&dir).await;
+    let clock = Arc::new(TestClock::new(NOW));
+    let concrete: Arc<TestClock> = Arc::clone(&clock);
+    let injected: Arc<dyn Clock> = concrete;
+    let backend = AdminBackend::new(store.clone(), injected);
+
+    let wrong = || Credentials {
+        username: USERNAME.to_owned(),
+        password: "wrong password".to_owned(),
+    };
+    let correct = || Credentials {
+        username: USERNAME.to_owned(),
+        password: PASSWORD.to_owned(),
+    };
+
+    for attempt in 1..=MAX_FAILED_SIGN_INS {
+        let result = backend
+            .authenticate(wrong())
+            .await
+            .expect("a failed sign-in must not surface an error");
+        assert!(
+            result.is_none(),
+            "wrong password attempt {attempt} must not authenticate"
+        );
+    }
+    assert!(
+        store
+            .is_locked(USERNAME, ts(NOW))
+            .await
+            .expect("read the lock state"),
+        "five failures must lock the account"
+    );
+
+    clock.advance(LOCKOUT_SECS + 1);
+    assert!(
+        !store
+            .is_locked(USERNAME, ts(NOW + LOCKOUT_SECS + 1))
+            .await
+            .expect("read the expired lock state"),
+        "the lockout must expire after fifteen minutes"
+    );
+
+    let after_expiry = backend
+        .authenticate(wrong())
+        .await
+        .expect("a post-expiry failure must not surface an error");
+    assert!(
+        after_expiry.is_none(),
+        "a wrong password after lock expiry must not authenticate"
+    );
+    assert!(
+        !store
+            .is_locked(USERNAME, ts(NOW + LOCKOUT_SECS + 1))
+            .await
+            .expect("read the lock state after one failure"),
+        "one wrong attempt after the lock has expired must not immediately re-lock the account"
+    );
+    let record = store
+        .find_user_by_username(USERNAME)
+        .await
+        .expect("find the admin")
+        .expect("the admin exists");
+    assert_eq!(
+        record.failed_attempts, 1,
+        "an expired lockout must reset the failure counter before counting the new failure"
+    );
+
+    let success = backend
+        .authenticate(correct())
+        .await
+        .expect("a valid sign-in must not surface an error");
+    assert!(
+        success.is_some(),
+        "the correct password must succeed after one post-expiry failure"
+    );
+}
+
+// T-039: a locked-out admin and an unknown username both redirect to the
+// generic sign-in error, never revealing that the account exists or is locked.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_039_sign_in_redirect_does_not_reveal_lockout() {
+    let dir = TempDir::new().expect("create a temporary directory");
+    let store = seeded_store(&dir).await;
+    let clock = Arc::new(TestClock::new(NOW));
+    let app = build_app(&store, &clock).await;
+    let concrete: Arc<TestClock> = Arc::clone(&clock);
+    let injected: Arc<dyn Clock> = concrete;
+    let backend = AdminBackend::new(store.clone(), injected);
+
+    for attempt in 1..=MAX_FAILED_SIGN_INS {
+        let result = backend
+            .authenticate(Credentials {
+                username: USERNAME.to_owned(),
+                password: "wrong password".to_owned(),
+            })
+            .await
+            .expect("a failed sign-in must not surface an error");
+        assert!(
+            result.is_none(),
+            "wrong password attempt {attempt} must not authenticate"
+        );
+    }
+    assert!(
+        store
+            .is_locked(USERNAME, ts(NOW))
+            .await
+            .expect("read the lock state"),
+        "five failures must lock the known admin"
+    );
+
+    let (csrf, pre) = sign_in_page(&app).await;
+    let pre = pre.expect("GET /sign-in must establish a session");
+    let response = app
+        .clone()
+        .oneshot(post_sign_in(USERNAME, PASSWORD, &csrf, Some(&pre)))
+        .await
+        .expect("submit the locked admin's correct password");
+    let (status, headers, _) = read_response(response).await;
+    assert_eq!(
+        status,
+        StatusCode::SEE_OTHER,
+        "a locked-out sign-in must redirect"
+    );
+    assert_eq!(
+        location(&headers).as_deref(),
+        Some("/sign-in?error=1"),
+        "a locked-out sign-in must redirect to the generic sign-in error"
+    );
+    assert_ne!(
+        location(&headers).as_deref(),
+        Some("/sign-in?error=locked"),
+        "the sign-in redirect must never reveal lockout state"
+    );
+
+    let (csrf, pre) = sign_in_page(&app).await;
+    let pre = pre.expect("GET /sign-in must establish a session for the unknown username");
+    let response = app
+        .clone()
+        .oneshot(post_sign_in("nobody", PASSWORD, &csrf, Some(&pre)))
+        .await
+        .expect("submit an unknown username");
+    let (status, headers, _) = read_response(response).await;
+    assert_eq!(
+        status,
+        StatusCode::SEE_OTHER,
+        "an unknown username sign-in must redirect"
+    );
+    assert_eq!(
+        location(&headers).as_deref(),
+        Some("/sign-in?error=1"),
+        "an unknown username must redirect to the same generic sign-in error"
+    );
+}
+
 // T-028: the store persists only the Argon2 PHC string and returns it verbatim.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_028_password_hash_is_stored_at_rest() {

@@ -16,19 +16,15 @@ use korpus_crypto::{DeviceKeyPair, encode_public_key, sign_request};
 use korpus_proto::PROTOCOL_VERSION;
 use korpus_proto::v1::{
     EnrollmentRequest, EnrollmentResponse, ErrorBody, ErrorCode, HEADER_DEVICE_ID,
-    HEADER_SIGNATURE, HEADER_TIMESTAMP, HeartbeatRequest,
+    HEADER_SIGNATURE, HEADER_TIMESTAMP, HEARTBEAT_PATH, HeartbeatRequest, SIGNED_METHOD,
 };
 
 /// Path to the device's persistent Ed25519 seed inside the data directory.
 const DEVICE_KEY_FILE: &str = "device.key";
 /// Path to the JSON agent configuration inside the data directory.
 const CONFIG_FILE: &str = "agent.json";
-/// Request path bound into every heartbeat signature.
-const HEARTBEAT_PATH: &str = "/v1/heartbeat";
 /// Request path used for enrollment.
 const ENROLL_PATH: &str = "/v1/enroll";
-/// HTTP method every signed request uses.
-const SIGNED_METHOD: &str = "POST";
 
 /// Filesystem locations owned by the agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +137,10 @@ pub enum AgentError {
     InvalidResponse,
     /// The server refused a heartbeat from this device.
     HeartbeatRejected(String),
+    /// The server reports that this device has been revoked.
+    DeviceRevoked,
+    /// The server does not recognize this device.
+    UnknownDevice,
 }
 
 impl AgentError {
@@ -160,8 +160,13 @@ impl AgentError {
             Self::Transport(_) => {
                 "Could not reach the server. Check that it is running and try again."
             }
-            Self::Io(_) | Self::InvalidResponse | Self::HeartbeatRejected(_) => {
-                "Setup failed. Try again."
+            Self::Io(_) | Self::InvalidResponse => "Setup failed. Try again.",
+            Self::HeartbeatRejected(_) => "The server refused this heartbeat. Try again.",
+            Self::DeviceRevoked => {
+                "This device was removed. Ask the household admin to add it again."
+            }
+            Self::UnknownDevice => {
+                "This device is not registered. Ask the household admin to add it again."
             }
         }
     }
@@ -177,6 +182,8 @@ impl fmt::Display for AgentError {
             Self::Io(message) => write!(f, "I/O failure: {message}"),
             Self::InvalidResponse => f.write_str("the server returned an invalid response"),
             Self::HeartbeatRejected(message) => write!(f, "the heartbeat was rejected: {message}"),
+            Self::DeviceRevoked => f.write_str("the device was revoked"),
+            Self::UnknownDevice => f.write_str("the device is not registered"),
         }
     }
 }
@@ -393,7 +400,11 @@ fn enrollment_error(body: &[u8]) -> AgentError {
 /// Chooses the heartbeat error for a non-200 server reply.
 fn heartbeat_error(body: &[u8]) -> AgentError {
     match serde_json::from_slice::<ErrorBody>(body) {
-        Ok(error) => AgentError::HeartbeatRejected(format!("{:?}: {}", error.code, error.message)),
+        Ok(error) => match error.code {
+            ErrorCode::DeviceRevoked => AgentError::DeviceRevoked,
+            ErrorCode::UnknownDevice => AgentError::UnknownDevice,
+            _ => AgentError::HeartbeatRejected(format!("{:?}: {}", error.code, error.message)),
+        },
         Err(_) => AgentError::InvalidResponse,
     }
 }

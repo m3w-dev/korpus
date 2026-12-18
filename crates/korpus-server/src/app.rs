@@ -12,8 +12,10 @@
 //! twelve-hour lifetime in addition to the sliding inactivity cookie. The clock
 //! is injected, so both tests and the production shell share one time source.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use askama::Template;
@@ -34,14 +36,15 @@ use korpus_domain::telemetry::{
 use korpus_proto::PROTOCOL_VERSION;
 use korpus_proto::v1::{
     EnrollmentRequest, EnrollmentResponse, ErrorBody, ErrorCode, HEADER_DEVICE_ID,
-    HEADER_SIGNATURE, HEADER_TIMESTAMP, HeartbeatRequest, HeartbeatResponse,
+    HEADER_SIGNATURE, HEADER_TIMESTAMP, HEARTBEAT_PATH, HeartbeatRequest, HeartbeatResponse,
+    SIGNED_METHOD,
 };
 use serde::Deserialize;
 use time::Duration;
 use tower_governor::GovernorLayer;
 use tower_governor::governor::GovernorConfigBuilder;
 use tower_sessions::cookie::SameSite;
-use tower_sessions::{Expiry, Session, SessionManagerLayer};
+use tower_sessions::{ExpiredDeletion, Expiry, Session, SessionManagerLayer};
 use tower_sessions_sqlx_store::SqliteStore;
 
 use crate::auth::{AdminBackend, AdminSession, AdminUser, Credentials};
@@ -56,6 +59,10 @@ const CSRF_KEY: &str = "csrf";
 
 /// Session key holding a one-shot message for the dashboard.
 const FLASH_KEY: &str = "flash";
+
+/// Session key holding the nonce for a newly issued setup code shown once on
+/// the dashboard.
+const ISSUED_CODE_NONCE_KEY: &str = "issued_code_nonce";
 
 /// How long a setup code stays valid, in seconds.
 const SETUP_CODE_TTL_SECS: i64 = 900;
@@ -76,12 +83,12 @@ const ABSOLUTE_SESSION_SECS: i64 = 12 * 60 * 60;
 /// How long the browser session cookie survives without activity.
 const INACTIVITY_MINUTES: i64 = 30;
 
-/// Maximum accepted difference, in seconds, between the server clock and a
-/// signed device timestamp.
+/// Default maximum accepted difference, in seconds, between the server clock
+/// and a signed device timestamp.
 ///
 /// A heartbeat whose timestamp is further than this from the server's injected
-/// clock is refused as stale before the store is touched. The binary may expose
-/// this value as configuration in a later change.
+/// clock is refused as stale before the store is touched. The server binary may
+/// override this default through configuration.
 pub const HEARTBEAT_SKEW_SECS: i64 = 300;
 
 /// Sign-in attempts one peer IP may spend immediately before the governor
@@ -90,12 +97,6 @@ const SIGN_IN_BURST: u32 = 5;
 
 /// Seconds until the sign-in governor refunds one attempt to a peer IP.
 const SIGN_IN_REFILL_SECS: u64 = 2;
-
-/// The HTTP method bound into every device request signature.
-const SIGNED_METHOD: &str = "POST";
-
-/// The request path bound into every heartbeat signature.
-const HEARTBEAT_PATH: &str = "/v1/heartbeat";
 
 /// The production [`Clock`], reading the system clock at the edge.
 #[derive(Debug, Clone, Copy, Default)]
@@ -136,8 +137,16 @@ impl std::error::Error for AppError {}
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        eprintln!("{}", self.message);
         (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
     }
+}
+
+/// A setup code held in memory until its one-time dashboard display.
+#[derive(Debug, Clone)]
+struct IssuedCode {
+    code: String,
+    expires_at: Timestamp,
 }
 
 /// State shared by the handlers: the store, the injected time source, and the
@@ -149,14 +158,72 @@ struct AppState {
     household_id: HouseholdId,
     server_address: String,
     server_fingerprint: String,
+    heartbeat_skew_secs: i64,
+    issued_codes: Arc<Mutex<HashMap<String, IssuedCode>>>,
 }
 
-/// Builds the application router with the supplied household details.
+/// Resolves the public base URL agents should use to reach the server.
+///
+/// An explicit `public_url` wins when it starts with `https://` and names a
+/// host without whitespace; surrounding whitespace and trailing slashes are
+/// removed. Binding to an unspecified address (`0.0.0.0` or `::`) without one
+/// is refused because agents cannot infer a reachable host.
+///
+/// # Errors
+///
+/// Returns [`AppError`] when an explicit public URL is not an `https://` URL
+/// with a host, or when the bind address is unspecified and no public URL was
+/// supplied.
+pub fn resolve_public_url(bind: SocketAddr, public_url: Option<&str>) -> Result<String, AppError> {
+    if let Some(public_url) = public_url {
+        let trimmed = public_url.trim().trim_end_matches('/');
+        let Some(rest) = trimmed.strip_prefix("https://") else {
+            return Err(AppError::new(
+                "resolving the public URL failed",
+                "the public URL must start with https://",
+            ));
+        };
+        if rest.is_empty() || trimmed.chars().any(char::is_whitespace) {
+            return Err(AppError::new(
+                "resolving the public URL failed",
+                "the public URL must name a host without whitespace",
+            ));
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+            bracketed.split(']').next().unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        if host.is_empty() {
+            return Err(AppError::new(
+                "resolving the public URL failed",
+                "the public URL must name a host",
+            ));
+        }
+        return Ok(trimmed.to_owned());
+    }
+
+    if bind.ip().is_unspecified() {
+        return Err(AppError::new(
+            "resolving the public URL failed",
+            "the bind address is unspecified; --public-url is required",
+        ));
+    }
+
+    Ok(format!("https://{bind}"))
+}
+
+/// Builds the application router with the supplied household details and
+/// heartbeat skew.
 ///
 /// This is the general constructor used by the executable, which knows the
 /// listener address and the pinned certificate fingerprint. The convenience
-/// [`build_router`] delegates here with those values left empty, which is what
-/// tests need.
+/// [`build_router`] delegates here with those values left empty and the default
+/// [`HEARTBEAT_SKEW_SECS`], which is what tests need. `heartbeat_skew_secs` is
+/// the maximum accepted difference, in seconds, between the server clock and a
+/// signed device timestamp.
 ///
 /// Every administrative route is protected by `FreshAdminSession`, which
 /// combines the `axum-login` session with the absolute expiry check. The
@@ -167,14 +234,23 @@ struct AppState {
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] when the household cannot be resolved, the session store
-/// schema cannot be migrated, or the sign-in governor configuration is invalid.
+/// Returns [`AppError`] when `heartbeat_skew_secs` is negative, the household
+/// cannot be resolved, the session store schema cannot be migrated, or the
+/// sign-in governor configuration is invalid.
 pub async fn build_router_with_info(
     store: Store,
     clock: Arc<dyn Clock>,
     server_address: String,
     server_fingerprint: String,
+    heartbeat_skew_secs: i64,
 ) -> Result<axum::Router, AppError> {
+    if heartbeat_skew_secs < 0 {
+        return Err(AppError::new(
+            "configuring the heartbeat skew failed",
+            "the heartbeat skew must be non-negative",
+        ));
+    }
+
     let household_id = store
         .default_household(clock.now())
         .await
@@ -185,6 +261,18 @@ pub async fn build_router_with_info(
         .migrate()
         .await
         .map_err(|error| AppError::new("migrating the session store failed", error))?;
+
+    let sweeper_store = session_store.clone();
+    let _sweeper = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if let Err(error) = sweeper_store.delete_expired().await {
+                eprintln!("deleting expired sessions failed: {error}");
+            }
+        }
+    });
 
     let session_layer = SessionManagerLayer::new(session_store)
         .with_name(SESSION_COOKIE_NAME)
@@ -201,6 +289,8 @@ pub async fn build_router_with_info(
         household_id,
         server_address,
         server_fingerprint,
+        heartbeat_skew_secs,
+        issued_codes: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let mut governor_builder = GovernorConfigBuilder::default();
@@ -220,7 +310,7 @@ pub async fn build_router_with_info(
 
     Ok(Router::new()
         .route("/v1/enroll", post(enroll))
-        .route("/v1/heartbeat", post(heartbeat))
+        .route(HEARTBEAT_PATH, post(heartbeat))
         .route("/sign-in", sign_in_routes)
         .route("/sign-out", post(sign_out))
         .route("/admin", get(admin))
@@ -240,7 +330,14 @@ pub async fn build_router_with_info(
 /// Returns [`AppError`] when the household cannot be resolved, the session store
 /// schema cannot be migrated, or the sign-in governor configuration is invalid.
 pub async fn build_router(store: Store, clock: Arc<dyn Clock>) -> Result<axum::Router, AppError> {
-    build_router_with_info(store, clock, String::new(), String::new()).await
+    build_router_with_info(
+        store,
+        clock,
+        String::new(),
+        String::new(),
+        HEARTBEAT_SKEW_SECS,
+    )
+    .await
 }
 
 /// Enrolls a device by consuming a single-use setup code.
@@ -259,6 +356,17 @@ async fn enroll(State(state): State<AppState>, body: Bytes) -> Response {
         return invalid_request("the enrollment request names an unsupported protocol version");
     }
 
+    let device_name = request.device_name.trim();
+    if device_name.is_empty() {
+        return invalid_request("the device name must not be empty");
+    }
+    if device_name.chars().count() > 64 {
+        return invalid_request("the device name must be at most 64 characters");
+    }
+    if device_name.chars().any(char::is_control) {
+        return invalid_request("the device name must not contain control characters");
+    }
+
     let public_key = match decode_public_key(&request.public_key) {
         Ok(public_key) => public_key,
         Err(_) => return invalid_request("the device public key is not valid base64 for 32 bytes"),
@@ -267,7 +375,7 @@ async fn enroll(State(state): State<AppState>, body: Bytes) -> Response {
     let now = state.clock.now();
     match state
         .store
-        .enroll_with_token(&request.setup_code, &request.device_name, &public_key, now)
+        .enroll_with_token(&request.setup_code, device_name, &public_key, now)
         .await
     {
         Ok(device) => {
@@ -301,8 +409,8 @@ async fn enroll(State(state): State<AppState>, body: Bytes) -> Response {
 ///
 /// The `x-korpus-device`, `x-korpus-timestamp`, and `x-korpus-signature`
 /// headers are parsed before the store is read. The device must exist and not
-/// be revoked, the timestamp must be within [`HEARTBEAT_SKEW_SECS`] of the
-/// injected clock, and the signature must cover the exact request body. The
+/// be revoked, the timestamp must be within the configured heartbeat skew of
+/// the injected clock, and the signature must cover the exact request body. The
 /// heartbeat request must then name the same device as the header; a repeated
 /// send time is refused as a replay by the store.
 async fn heartbeat(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -342,7 +450,7 @@ async fn heartbeat(State(state): State<AppState>, headers: HeaderMap, body: Byte
 
     let now = state.clock.now();
     let skew = now.as_secs().saturating_sub(timestamp).saturating_abs();
-    if skew > HEARTBEAT_SKEW_SECS {
+    if skew > state.heartbeat_skew_secs {
         return unauthorized(
             ErrorCode::StaleTimestamp,
             "the request timestamp is outside the accepted window",
@@ -366,8 +474,24 @@ async fn heartbeat(State(state): State<AppState>, headers: HeaderMap, body: Byte
         Ok(request) => request,
         Err(_) => return invalid_request("the heartbeat request is not valid JSON"),
     };
-    if request.device_id != device_id_hex {
+
+    let mut request_device_id_bytes = [0u8; 16];
+    if hex::decode_to_slice(&request.device_id, &mut request_device_id_bytes).is_err() {
+        return invalid_request("the heartbeat device id must be 16 bytes of hexadecimal");
+    }
+    if request_device_id_bytes != device_id_bytes {
         return invalid_request("the heartbeat names a different device");
+    }
+
+    let body_skew = now
+        .as_secs()
+        .saturating_sub(request.sent_at)
+        .saturating_abs();
+    if body_skew > state.heartbeat_skew_secs {
+        return unauthorized(
+            ErrorCode::StaleTimestamp,
+            "the request timestamp is outside the accepted window",
+        );
     }
 
     let heartbeat = Heartbeat::new(device_id, Timestamp::from_secs(request.sent_at));
@@ -418,7 +542,8 @@ fn unauthorized(code: ErrorCode, message: &str) -> Response {
 
 /// Builds a `500 Internal Server Error` [`ErrorBody`] response without leaking
 /// the underlying store detail.
-fn internal_error(_error: &StoreError) -> Response {
+fn internal_error(error: &StoreError) -> Response {
+    eprintln!("internal server error: {error}");
     error_response(
         StatusCode::INTERNAL_SERVER_ERROR,
         ErrorCode::Internal,
@@ -463,7 +588,6 @@ async fn sign_in_page(
     let csrf_token = session_csrf(&session).await?;
     let error = match query.error.as_deref() {
         Some("1") => Some("That username or password didn't work.".to_owned()),
-        Some("locked") => Some("Too many tries. Wait 15 minutes and try again.".to_owned()),
         _ => None,
     };
     let view = SignInView { csrf_token, error };
@@ -482,9 +606,8 @@ async fn sign_in(
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
 
-    let username = form.username;
     let credentials = Credentials {
-        username: username.clone(),
+        username: form.username,
         password: form.password,
     };
     let user = auth_session
@@ -493,17 +616,7 @@ async fn sign_in(
         .map_err(|error| AppError::new("authenticating the administrator failed", error))?;
 
     let Some(user) = user else {
-        let locked = state
-            .store
-            .is_locked(&username, state.clock.now())
-            .await
-            .map_err(|error| AppError::new("reading the lock state failed", error))?;
-        let target = if locked {
-            "/sign-in?error=locked"
-        } else {
-            "/sign-in?error=1"
-        };
-        return Ok(Redirect::to(target).into_response());
+        return Ok(Redirect::to("/sign-in?error=1").into_response());
     };
 
     auth_session
@@ -527,12 +640,38 @@ async fn sign_in(
 }
 
 /// Ends the session and returns to the sign-in page.
-async fn sign_out(auth_session: AdminSession) -> Result<Redirect, AppError> {
+async fn sign_out(
+    State(state): State<AppState>,
+    auth_session: AdminSession,
+    session: Session,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    if !csrf_matches(&session, form.csrf.as_deref()).await? {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+
+    let nonce = session
+        .get::<String>(ISSUED_CODE_NONCE_KEY)
+        .await
+        .map_err(|error| AppError::new("reading the issued setup code nonce failed", error))?;
+    if let Some(nonce) = nonce {
+        state
+            .issued_codes
+            .lock()
+            .map_err(|_| {
+                AppError::new(
+                    "discarding the issued setup code failed",
+                    "the issued setup code lock is poisoned",
+                )
+            })?
+            .remove(&nonce);
+    }
+
     auth_session
         .logout()
         .await
         .map_err(|error| AppError::new("ending the session failed", error))?;
-    Ok(Redirect::to("/sign-in"))
+    Ok(Redirect::to("/sign-in").into_response())
 }
 
 /// The protected dashboard entry point.
@@ -541,7 +680,27 @@ async fn admin(
     _fresh: FreshAdminSession,
     session: Session,
 ) -> Result<Response, AppError> {
-    render_dashboard(&state, &session, None).await
+    let nonce = session
+        .remove::<String>(ISSUED_CODE_NONCE_KEY)
+        .await
+        .map_err(|error| AppError::new("reading the issued setup code nonce failed", error))?;
+    let issued_code = match nonce {
+        Some(nonce) => {
+            let now = state.clock.now();
+            let mut issued_codes = state.issued_codes.lock().map_err(|_| {
+                AppError::new(
+                    "reading the issued setup code failed",
+                    "the issued setup code lock is poisoned",
+                )
+            })?;
+            match issued_codes.remove(&nonce) {
+                Some(issued) if issued.expires_at.as_secs() > now.as_secs() => Some(issued.code),
+                _ => None,
+            }
+        }
+        None => None,
+    };
+    render_dashboard(&state, &session, issued_code).await
 }
 
 /// Issues a single-use setup code and shows it once on the dashboard.
@@ -569,7 +728,24 @@ async fn create_setup_code(
         .await
         .map_err(|error| AppError::new("issuing the setup code failed", error))?;
 
-    render_dashboard(&state, &session, Some(code)).await
+    let nonce = csrf_token()?;
+    let expires_at = Timestamp::from_secs(now.as_secs().saturating_add(SETUP_CODE_TTL_SECS));
+    {
+        let mut issued_codes = state.issued_codes.lock().map_err(|_| {
+            AppError::new(
+                "storing the issued setup code failed",
+                "the issued setup code lock is poisoned",
+            )
+        })?;
+        issued_codes.retain(|_, issued| issued.expires_at.as_secs() > now.as_secs());
+        issued_codes.insert(nonce.clone(), IssuedCode { code, expires_at });
+    }
+
+    session
+        .insert(ISSUED_CODE_NONCE_KEY, nonce)
+        .await
+        .map_err(|error| AppError::new("storing the issued setup code failed", error))?;
+    Ok(Redirect::to("/admin").into_response())
 }
 
 /// Revokes a device, records a flash message, and returns to the dashboard.
@@ -590,7 +766,12 @@ async fn revoke_device_route(
 
     match state
         .store
-        .revoke_device(device_id, state.clock.now(), fresh.user.username())
+        .revoke_device(
+            state.household_id,
+            device_id,
+            state.clock.now(),
+            fresh.user.username(),
+        )
         .await
     {
         Ok(_) => {
@@ -806,18 +987,20 @@ impl FromRequestParts<AppState> for FreshAdminSession {
         let auth_session = AdminSession::from_request_parts(parts, state)
             .await
             .map_err(|error| {
+                eprintln!("loading the admin session failed: {error:?}");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("loading the admin session failed: {error:?}"),
+                    "an internal server error occurred",
                 )
                     .into_response()
             })?;
         let session = Session::from_request_parts(parts, state)
             .await
             .map_err(|error| {
+                eprintln!("loading the session failed: {error:?}");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("loading the session failed: {error:?}"),
+                    "an internal server error occurred",
                 )
                     .into_response()
             })?;

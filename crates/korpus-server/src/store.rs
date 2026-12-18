@@ -6,8 +6,8 @@
 //! the database, not a stale in-memory `Device`, decides whether a request is
 //! still authorized.
 //!
-//! Only the SHA-256 digest of a setup code is persisted. The plaintext code
-//! exists only in the response that shows it to the household admin.
+//! Only the SHA-256 digest of a setup code is persisted. The plaintext code is
+//! held in memory only long enough to show it once to the household admin.
 
 use std::fmt;
 use std::time::Duration;
@@ -39,11 +39,11 @@ const SELECT_DEVICES_BY_HOUSEHOLD: &str = "SELECT id, household_id, name, public
 
 /// Loads an administrative account by username.
 const SELECT_USER_BY_USERNAME: &str = "SELECT id, username, password_hash, role, \
-     failed_attempts, locked_until FROM users WHERE username = ?";
+     failed_attempts, locked_until FROM users WHERE username = ? AND disabled_at IS NULL";
 
 /// Loads an administrative account by row identity.
 const SELECT_USER_BY_ID: &str = "SELECT id, username, password_hash, role, \
-     failed_attempts, locked_until FROM users WHERE id = ?";
+     failed_attempts, locked_until FROM users WHERE id = ? AND disabled_at IS NULL";
 
 /// A handle to the server's SQLite database.
 ///
@@ -378,37 +378,45 @@ impl Store {
         Ok(device)
     }
 
-    /// Revokes a device and returns its updated state.
+    /// Revokes a device in `household_id` and returns its updated state.
     ///
     /// The first revocation records `device_revoked` against `actor` and keeps
     /// `now` as the revocation instant. Revoking an already-revoked device is
     /// idempotent: it returns the device unchanged and writes no second audit
-    /// entry.
+    /// entry. A device belonging to another household is treated as unknown.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::DeviceUnknown`] when the device does not exist, or
-    /// [`StoreError::Database`] when the write fails.
+    /// Returns [`StoreError::DeviceUnknown`] when the device does not exist in
+    /// `household_id`, or [`StoreError::Database`] when the write fails.
     pub async fn revoke_device(
         &self,
+        household_id: HouseholdId,
         id: DeviceId,
         now: Timestamp,
         actor: &str,
     ) -> Result<Device, StoreError> {
         let mut transaction = self.pool.begin().await.map_err(database_error)?;
 
-        let updated =
-            sqlx::query("UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
-                .bind(now.as_secs())
-                .bind(id.as_bytes().as_slice())
-                .execute(&mut *transaction)
-                .await
-                .map_err(database_error)?;
+        let updated = sqlx::query(
+            "UPDATE devices SET revoked_at = ? \
+             WHERE id = ? AND household_id = ? AND revoked_at IS NULL",
+        )
+        .bind(now.as_secs())
+        .bind(id.as_bytes().as_slice())
+        .bind(household_id.as_bytes().as_slice())
+        .execute(&mut *transaction)
+        .await
+        .map_err(database_error)?;
 
         let Some(device) = select_device(&mut transaction, id).await? else {
             transaction.rollback().await.map_err(database_error)?;
             return Err(StoreError::DeviceUnknown);
         };
+        if device.household_id() != household_id {
+            transaction.rollback().await.map_err(database_error)?;
+            return Err(StoreError::DeviceUnknown);
+        }
 
         if updated.rows_affected() == 1 {
             let target = format!("device:{}", hex(id.as_bytes()));
@@ -451,7 +459,8 @@ impl Store {
              ON CONFLICT(username) DO UPDATE SET \
              password_hash = excluded.password_hash, \
              failed_attempts = 0, \
-             locked_until = NULL",
+             locked_until = NULL, \
+             disabled_at = NULL",
         )
         .bind(household_id.as_bytes().as_slice())
         .bind(username)
@@ -498,9 +507,11 @@ impl Store {
 
     /// Records one failed sign-in for `username`.
     ///
-    /// The counter is incremented, and when the new count reaches
-    /// `max_attempts` the account is locked until `now + lock_secs`. Attempts
-    /// against an unknown username are ignored.
+    /// An expired lockout is cleared before the counter is incremented, so a
+    /// fresh sequence of failures must again reach `max_attempts` to lock the
+    /// account. When the new count reaches `max_attempts`, the account is
+    /// locked until `now + lock_secs`. Attempts against an unknown username are
+    /// ignored.
     ///
     /// # Errors
     ///
@@ -512,7 +523,20 @@ impl Store {
         max_attempts: u32,
         lock_secs: i64,
     ) -> Result<(), StoreError> {
-        let locked_until = now.as_secs().saturating_add(lock_secs);
+        let now_secs = now.as_secs();
+        let locked_until = now_secs.saturating_add(lock_secs);
+        let mut transaction = self.pool.begin().await.map_err(database_error)?;
+
+        sqlx::query(
+            "UPDATE users SET failed_attempts = 0, locked_until = NULL \
+             WHERE username = ? AND locked_until IS NOT NULL AND locked_until <= ?",
+        )
+        .bind(username)
+        .bind(now_secs)
+        .execute(&mut *transaction)
+        .await
+        .map_err(database_error)?;
+
         sqlx::query(
             "UPDATE users SET \
              failed_attempts = failed_attempts + 1, \
@@ -522,9 +546,11 @@ impl Store {
         .bind(i64::from(max_attempts))
         .bind(locked_until)
         .bind(username)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await
         .map_err(database_error)?;
+
+        transaction.commit().await.map_err(database_error)?;
         Ok(())
     }
 
@@ -824,8 +850,12 @@ fn decode_device(row: &SqliteRow) -> Result<Device, StoreError> {
 }
 
 /// Hashes a setup code; only this digest is persisted.
+///
+/// Codes are trimmed and ASCII-uppercased first so mixed-case or
+/// whitespace-padded input matches the issued code.
 fn hash_code(code: &str) -> [u8; 32] {
-    Sha256::digest(code.as_bytes()).into()
+    let normalized = code.trim().to_ascii_uppercase();
+    Sha256::digest(normalized.as_bytes()).into()
 }
 
 /// Generates an opaque 16-byte device identity.

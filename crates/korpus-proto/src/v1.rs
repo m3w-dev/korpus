@@ -18,6 +18,12 @@ pub const HEADER_TIMESTAMP: &str = "x-korpus-timestamp";
 /// Header carrying the request signature.
 pub const HEADER_SIGNATURE: &str = "x-korpus-signature";
 
+/// HTTP method bound into every signed device request.
+pub const SIGNED_METHOD: &str = "POST";
+
+/// Request path bound into every heartbeat signature.
+pub const HEARTBEAT_PATH: &str = "/v1/heartbeat";
+
 /// Enrollment request sent by an agent to claim a household.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentRequest {

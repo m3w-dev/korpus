@@ -13,7 +13,9 @@ use std::time::Duration;
 use axum_server::tls_rustls::RustlsConfig;
 use clap::{Parser, Subcommand};
 use korpus_domain::shared::Clock;
-use korpus_server::app::{SystemClock, build_router_with_info};
+use korpus_server::app::{
+    HEARTBEAT_SKEW_SECS, SystemClock, build_router_with_info, resolve_public_url,
+};
 use korpus_server::store::Store;
 use korpus_server::tls::ensure_self_signed;
 
@@ -37,6 +39,18 @@ enum Command {
         /// Address the HTTPS listener binds to.
         #[arg(long, default_value = "127.0.0.1:8443")]
         bind: SocketAddr,
+        /// Public base URL agents use to reach this server. Required when the
+        /// bind address is unspecified.
+        #[arg(long)]
+        public_url: Option<String>,
+        /// Maximum accepted difference, in seconds, between the server clock
+        /// and a signed device timestamp.
+        #[arg(
+            long,
+            default_value_t = HEARTBEAT_SKEW_SECS,
+            value_parser = clap::value_parser!(i64).range(0..)
+        )]
+        heartbeat_skew: i64,
     },
     /// Creates or updates an administrator account.
     SetAdminPassword {
@@ -52,7 +66,12 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
-        Command::Serve { data_dir, bind } => serve(data_dir, bind).await,
+        Command::Serve {
+            data_dir,
+            bind,
+            public_url,
+            heartbeat_skew,
+        } => serve(data_dir, bind, public_url, heartbeat_skew).await,
         Command::SetAdminPassword { data_dir, username } => {
             set_admin_password(data_dir, username).await
         }
@@ -60,17 +79,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Serves the application over HTTPS until the process is interrupted.
-async fn serve(data_dir: PathBuf, bind: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(
+    data_dir: PathBuf,
+    bind: SocketAddr,
+    public_url: Option<String>,
+    heartbeat_skew: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
     let store = open_store(&data_dir).await?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let household = store.default_household(clock.now()).await?;
 
+    let server_address = resolve_public_url(bind, public_url.as_deref())?;
     let tls = ensure_self_signed(&data_dir)?;
     let router = build_router_with_info(
         store,
         Arc::clone(&clock),
-        format!("https://{bind}"),
+        server_address,
         tls.fingerprint.clone(),
+        heartbeat_skew,
     )
     .await?;
 

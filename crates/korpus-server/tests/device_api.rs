@@ -23,7 +23,7 @@ use korpus_proto::v1::{
     self, EnrollmentRequest, ErrorBody, ErrorCode, HEADER_DEVICE_ID, HEADER_SIGNATURE,
     HEADER_TIMESTAMP, HeartbeatRequest,
 };
-use korpus_server::app::build_router;
+use korpus_server::app::{build_router, build_router_with_info};
 use korpus_server::store::Store;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -131,6 +131,20 @@ async fn build_app(store: &Store, clock: &Arc<TestClock>) -> Router {
         .expect("build the application router")
 }
 
+async fn build_app_with_skew(store: &Store, clock: &Arc<TestClock>, skew_secs: i64) -> Router {
+    let concrete: Arc<TestClock> = Arc::clone(clock);
+    let clock: Arc<dyn Clock> = concrete;
+    build_router_with_info(
+        store.clone(),
+        clock,
+        "https://127.0.0.1:8443".to_owned(),
+        String::new(),
+        skew_secs,
+    )
+    .await
+    .expect("build the application router with a custom skew bound")
+}
+
 /// One test fixture: the temp directory (kept alive for the store), the store,
 /// the movable clock, and the router built over them.
 struct Harness {
@@ -194,10 +208,14 @@ async fn call(app: &Router, request: Request<Body>) -> (StatusCode, String) {
 }
 
 fn enrollment_body(code: &str, keypair: &DeviceKeyPair) -> String {
+    enrollment_body_with_name(code, keypair, "Kitchen Sensor")
+}
+
+fn enrollment_body_with_name(code: &str, keypair: &DeviceKeyPair, device_name: &str) -> String {
     serde_json::to_string(&EnrollmentRequest {
         version: v1::VERSION,
         setup_code: code.to_owned(),
-        device_name: "Kitchen Sensor".to_owned(),
+        device_name: device_name.to_owned(),
         public_key: encode_public_key(&keypair.public_key_bytes()),
     })
     .expect("serialize the enrollment request")
@@ -375,7 +393,7 @@ async fn t_016_revoked_device_is_refused() {
 
     harness
         .store
-        .revoke_device(device_id, ts(NOW), "admin")
+        .revoke_device(household_id(), device_id, ts(NOW), "admin")
         .await
         .expect("revoke the device");
 
@@ -578,5 +596,244 @@ async fn t_enrollment_rejects_unknown_code() {
     assert_eq!(
         code, "token_unknown",
         "the refusal must be TokenUnknown: {body}"
+    );
+}
+
+// T-041: device names are validated and normalized at enrollment. An empty
+// (whitespace-only) or overlong name is refused; a padded name is trimmed
+// before it is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_041_device_name_is_validated_and_trimmed() {
+    let harness = harness().await;
+    let keypair = DeviceKeyPair::from_seed(SEED);
+
+    issue_token(&harness.store, "T041-SPACE", 900).await;
+    let (status, body) = call(
+        &harness.app,
+        json_post(
+            "/v1/enroll",
+            &enrollment_body_with_name("T041-SPACE", &keypair, "   "),
+            &[],
+        ),
+    )
+    .await;
+    let error = client_error_body(status, &body, "enrolling with a whitespace-only name");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a whitespace-only device name must be 400, got {status}: {body}"
+    );
+    assert_eq!(
+        error.code,
+        ErrorCode::InvalidRequest,
+        "a whitespace-only device name must be InvalidRequest: {body}"
+    );
+
+    issue_token(&harness.store, "T041-LONG", 900).await;
+    let overlong = "a".repeat(65);
+    let (status, body) = call(
+        &harness.app,
+        json_post(
+            "/v1/enroll",
+            &enrollment_body_with_name("T041-LONG", &keypair, &overlong),
+            &[],
+        ),
+    )
+    .await;
+    let error = client_error_body(status, &body, "enrolling with a 65-character name");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a 65-character device name must be 400, got {status}: {body}"
+    );
+    assert_eq!(
+        error.code,
+        ErrorCode::InvalidRequest,
+        "a 65-character device name must be InvalidRequest: {body}"
+    );
+
+    issue_token(&harness.store, "T041-CTRL", 900).await;
+    let (status, body) = call(
+        &harness.app,
+        json_post(
+            "/v1/enroll",
+            &enrollment_body_with_name("T041-CTRL", &keypair, "Bad\nName"),
+            &[],
+        ),
+    )
+    .await;
+    let error = client_error_body(
+        status,
+        &body,
+        "enrolling with a control character in the name",
+    );
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a device name with a control character must be 400, got {status}: {body}"
+    );
+    assert_eq!(
+        error.code,
+        ErrorCode::InvalidRequest,
+        "a device name with a control character must be InvalidRequest: {body}"
+    );
+
+    issue_token(&harness.store, "T041-TRIM", 900).await;
+    let (status, body) = call(
+        &harness.app,
+        json_post(
+            "/v1/enroll",
+            &enrollment_body_with_name("T041-TRIM", &keypair, "  Kitchen  "),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a padded device name must be accepted, got {status}: {body}"
+    );
+    let response: v1::EnrollmentResponse = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("expected an EnrollmentResponse ({error}): {body}"));
+    let device_id = parse_device_id(&response.device_id);
+    let device = harness
+        .store
+        .find_device(device_id)
+        .await
+        .expect("find the enrolled device")
+        .expect("the enrolled device must exist");
+    assert_eq!(
+        device.name(),
+        "Kitchen",
+        "the stored device name must be trimmed"
+    );
+}
+
+// T-043: the body sent_at is also skew-checked, not just the request header
+// timestamp. A body time more than 300 seconds in the past or future is stale
+// even when the signed header timestamp is current.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_043_body_sent_at_is_skew_checked() {
+    let harness = harness().await;
+    let code = "T043-CODE";
+    issue_token(&harness.store, code, 900).await;
+    let keypair = DeviceKeyPair::from_seed(SEED);
+    let device_id = enroll_device(&harness.app, code, &keypair).await;
+
+    let (status, body) = call(
+        &harness.app,
+        signed_heartbeat(&keypair, device_id, NOW - MAX_SKEW_SECS - 1, NOW),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a body sent_at 301 seconds in the past must be refused with 401, got {status}: {body}"
+    );
+    assert_eq!(
+        parse_error(&body).code,
+        ErrorCode::StaleTimestamp,
+        "a stale body sent_at must be StaleTimestamp: {body}"
+    );
+
+    let (status, body) = call(
+        &harness.app,
+        signed_heartbeat(&keypair, device_id, NOW + MAX_SKEW_SECS + 1, NOW),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a body sent_at 301 seconds in the future must be refused with 401, got {status}: {body}"
+    );
+    assert_eq!(
+        parse_error(&body).code,
+        ErrorCode::StaleTimestamp,
+        "a future body sent_at must be StaleTimestamp: {body}"
+    );
+}
+
+// T-044: the heartbeat skew bound is configurable through
+// build_router_with_info; with a one-second bound, a two-second-old request is
+// stale and a one-second-old request is accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_044_heartbeat_skew_is_configurable() {
+    let dir = TempDir::new().expect("create a temporary directory");
+    let store = open_store(&dir).await;
+    store
+        .ensure_household(household_id(), ts(NOW))
+        .await
+        .expect("ensure the household");
+    let clock = Arc::new(TestClock::new(NOW));
+    let app = build_app_with_skew(&store, &clock, 1).await;
+
+    let code = "T044-CODE";
+    issue_token(&store, code, 900).await;
+    let keypair = DeviceKeyPair::from_seed(SEED);
+    let device_id = enroll_device(&app, code, &keypair).await;
+
+    let (status, body) = call(
+        &app,
+        signed_heartbeat(&keypair, device_id, NOW - 2, NOW - 2),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a two-second-old heartbeat must be stale under a one-second bound, got {status}: {body}"
+    );
+    assert_eq!(
+        parse_error(&body).code,
+        ErrorCode::StaleTimestamp,
+        "the refusal must be StaleTimestamp: {body}"
+    );
+
+    let (status, body) = call(
+        &app,
+        signed_heartbeat(&keypair, device_id, NOW - 1, NOW - 1),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a one-second-old heartbeat must be accepted under a one-second bound, got {status}: {body}"
+    );
+}
+
+// T-045: the device id is compared by bytes, so an uppercase hex device id in
+// the header matches the lowercase hex device id in the signed JSON body.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_045_heartbeat_device_id_comparison_is_case_insensitive() {
+    let harness = harness().await;
+    let code = "T045-CODE";
+    issue_token(&harness.store, code, 900).await;
+    let keypair = DeviceKeyPair::from_seed(SEED);
+    let device_id = enroll_device(&harness.app, code, &keypair).await;
+
+    let lowercase = hex_encode(device_id.as_bytes());
+    let uppercase = lowercase.to_uppercase();
+    let body = heartbeat_body(device_id, NOW);
+    assert!(
+        body.contains(&lowercase),
+        "the heartbeat body must carry the lowercase device id: {body}"
+    );
+    let signature = sign_request(
+        &keypair,
+        "POST",
+        "/v1/heartbeat",
+        body.as_bytes(),
+        NOW,
+        device_id.as_bytes(),
+    );
+    let headers = [
+        (HEADER_DEVICE_ID, uppercase),
+        (HEADER_TIMESTAMP, NOW.to_string()),
+        (HEADER_SIGNATURE, signature.to_hex()),
+    ];
+    let (status, response) = call(&harness.app, json_post("/v1/heartbeat", &body, &headers)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an uppercase header device id must match the lowercase body device id, got {status}: {response}"
     );
 }
