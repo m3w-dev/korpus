@@ -523,6 +523,18 @@ fn details_block_with_summary(html: &str, expected: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Returns the Details disclosure whose visible text contains `needle`.
+fn details_disclosure_containing(html: &str, needle: &str) -> String {
+    details_blocks(html)
+        .into_iter()
+        .filter(|block| summary_text(block).as_deref() == Some("Details"))
+        .find(|block| strip_tags(block).contains(needle))
+        .unwrap_or_else(|| {
+            panic!("expected a Details disclosure containing {needle:?}, got:\n{html}")
+        })
+        .to_owned()
+}
+
 /// Returns the primary visible text: details disclosures removed, then tags.
 fn primary_text(html: &str) -> String {
     let content = main_content(html);
@@ -609,6 +621,11 @@ async fn t_060_scan_results_render_household_phrases_devices_and_order() {
     let kitchen = enroll_household_device(&app, &store, "T060-A", DEVICE_NAME, 7).await;
     let garage = enroll_household_device(&app, &store, "T060-B", "Garage Sensor", 8).await;
 
+    let clean_hash_hex = hex_encode(&[0xC1u8; 32]);
+    let hash_match_bytes = [0xBBu8; 32];
+    let hash_match_hex = hex_encode(&hash_match_bytes);
+    let hash_match_hash = FileHash::from_bytes(hash_match_bytes);
+
     let older_clean = make_report(
         garage,
         "artifacts/older-clean.txt",
@@ -633,9 +650,72 @@ async fn t_060_scan_results_render_household_phrases_devices_and_order() {
         rule_match("korpus_eicar_test_file", 0),
         NOW - 100,
     );
+    let time_capped = make_report(
+        kitchen,
+        "artifacts/slow.txt",
+        128,
+        None,
+        Verdict::from_evidence(Evidence::NotEvaluated(NotEvaluatedReason::TimeCap)),
+        NOW - 700,
+    );
+    let concurrency_capped = make_report(
+        kitchen,
+        "artifacts/busy.txt",
+        128,
+        None,
+        Verdict::from_evidence(Evidence::NotEvaluated(NotEvaluatedReason::ConcurrencyCap)),
+        NOW - 600,
+    );
+    let read_error = make_report(
+        garage,
+        "artifacts/unreadable.txt",
+        128,
+        None,
+        Verdict::from_evidence(Evidence::NotEvaluated(NotEvaluatedReason::ReadError)),
+        NOW - 500,
+    );
+    let just_now = make_report(
+        kitchen,
+        "artifacts/just-scanned.txt",
+        64,
+        Some(file_hash(0xDD)),
+        Verdict::from_evidence(Evidence::NoMatch),
+        NOW,
+    );
+    let two_hours = make_report(
+        garage,
+        "artifacts/two-hours.txt",
+        64,
+        Some(file_hash(0xEE)),
+        Verdict::from_evidence(Evidence::NoMatch),
+        NOW - 7_200,
+    );
+    let two_days = make_report(
+        kitchen,
+        "artifacts/two-days.txt",
+        64,
+        Some(file_hash(0xCC)),
+        Verdict::from_evidence(Evidence::NoMatch),
+        NOW - 2 * 86_400,
+    );
+    let hash_matched = make_report(
+        kitchen,
+        "artifacts/hash-match.bin",
+        96,
+        Some(hash_match_hash),
+        Verdict::from_evidence(Evidence::HashMatch(hash_match_hash)),
+        NOW - 50,
+    );
     insert_report(&store, &older_clean, NOW).await;
     insert_report(&store, &unknown, NOW + 1).await;
     insert_report(&store, &malicious, NOW + 2).await;
+    insert_report(&store, &time_capped, NOW + 3).await;
+    insert_report(&store, &concurrency_capped, NOW + 4).await;
+    insert_report(&store, &read_error, NOW + 5).await;
+    insert_report(&store, &just_now, NOW + 6).await;
+    insert_report(&store, &two_hours, NOW + 7).await;
+    insert_report(&store, &two_days, NOW + 8).await;
+    insert_report(&store, &hash_matched, NOW + 9).await;
 
     let (status, body) = dashboard_body(&app).await;
     assert_eq!(
@@ -672,6 +752,16 @@ async fn t_060_scan_results_render_household_phrases_devices_and_order() {
         scan_results.contains("The file is too large to check."),
         "the size-cap unknown report must show its plain-language reason line, got:\n{scan_results}"
     );
+    for expected_reason in [
+        "Checking the file took too long.",
+        "The device was busy checking other files.",
+        "The file could not be read.",
+    ] {
+        assert!(
+            scan_results.contains(expected_reason),
+            "each not-evaluated report must show its plain-language reason line {expected_reason:?}, got:\n{scan_results}"
+        );
+    }
     for expected_time in [
         "Scanned 5 minutes ago",
         "Scanned 3 minutes ago",
@@ -682,6 +772,56 @@ async fn t_060_scan_results_render_household_phrases_devices_and_order() {
             "each result row must show its relative scanned time {expected_time:?}, got:\n{scan_results}"
         );
     }
+    for expected_time in [
+        "Scanned just now",
+        "Scanned 2 hours ago",
+        "Scanned 2 days ago",
+    ] {
+        assert!(
+            scan_results.contains(expected_time),
+            "each result row must show its relative scanned time {expected_time:?}, got:\n{scan_results}"
+        );
+    }
+    assert!(
+        scan_results.matches("Dangerous file").count() >= 2,
+        "both the rule-matched and hash-matched reports must use \"Dangerous file\", got:\n{scan_results}"
+    );
+
+    let hash_match_details = strip_tags(&details_disclosure_containing(
+        content,
+        "artifacts/hash-match.bin",
+    ));
+    assert_labeled(&hash_match_details, "File fingerprint", &hash_match_hex);
+    assert_labeled(&hash_match_details, "File path", "artifacts/hash-match.bin");
+    assert!(
+        !hash_match_details.contains("Known threat"),
+        "a hash-matched result has no rule to show as a known threat, got:\n{hash_match_details}"
+    );
+
+    let clean_details = strip_tags(&details_disclosure_containing(
+        content,
+        "artifacts/older-clean.txt",
+    ));
+    assert_labeled(&clean_details, "File fingerprint", &clean_hash_hex);
+    assert_labeled(&clean_details, "File path", "artifacts/older-clean.txt");
+    assert!(
+        !clean_details.contains("Known threat"),
+        "a clean result must not show a known threat, got:\n{clean_details}"
+    );
+
+    let unknown_details = strip_tags(&details_disclosure_containing(
+        content,
+        "artifacts/too-big.bin",
+    ));
+    assert_labeled(&unknown_details, "File path", "artifacts/too-big.bin");
+    assert!(
+        !unknown_details.contains("File fingerprint"),
+        "an unknown result without a fingerprint must not show a file fingerprint, got:\n{unknown_details}"
+    );
+    assert!(
+        !unknown_details.contains("Known threat"),
+        "an unknown result must not show a known threat, got:\n{unknown_details}"
+    );
 
     let kitchen_count = scan_results.matches(DEVICE_NAME).count();
     assert!(

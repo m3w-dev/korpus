@@ -1066,4 +1066,94 @@ fn t_049_cli_scan_prints_household_verdict_and_warns_on_report_failure() {
             "stdout must not expose internal term {banned:?}: {stdout}"
         );
     }
+
+    // T-049: an EICAR fixture prints the household dangerous-file verdict
+    // phrase and keeps internal terms out of the household output.
+    let eicar_path = write_fixture(&data, "eicar-fixture.txt", &eicar_bytes());
+    let eicar_output = run_agent(&[
+        "scan",
+        eicar_path.to_str().expect("path is UTF-8"),
+        "--data-dir",
+        data.path().to_str().expect("path is UTF-8"),
+    ]);
+    let eicar_stdout = text(&eicar_output.stdout);
+    let eicar_stderr = text(&eicar_output.stderr);
+    assert_eq!(
+        eicar_output.status.code(),
+        Some(1),
+        "an undelivered EICAR scan report must exit 1; stdout: {eicar_stdout}; stderr: {eicar_stderr}"
+    );
+    assert!(
+        eicar_stdout.contains("Dangerous file"),
+        "stdout must contain the household dangerous-file verdict phrase: {eicar_stdout}"
+    );
+    assert!(
+        eicar_stderr.to_lowercase().contains("could not be sent"),
+        "stderr must warn that the EICAR result could not be sent: {eicar_stderr}"
+    );
+    for banned in [
+        "Verdict",
+        "Evidence",
+        "Rule",
+        "Hash",
+        "ScanReport",
+        "YARA",
+        "EICAR",
+        "Artifact",
+    ] {
+        assert!(
+            !eicar_stdout.contains(banned),
+            "EICAR stdout must not expose internal term {banned:?}: {eicar_stdout}"
+        );
+    }
+
+    // The size-cap Unknown CLI path: a sparse file just over the default
+    // 100 MiB limit trips the pre-read metadata size check without writing
+    // the file contents.
+    let oversize_path = data.path().join("large-file.bin");
+    let oversize_file = std::fs::File::create(&oversize_path).expect("create the oversize fixture");
+    oversize_file
+        .set_len(100 * 1024 * 1024 + 1)
+        .expect("size the oversize fixture");
+    drop(oversize_file);
+    let oversize_output = run_agent(&[
+        "scan",
+        oversize_path.to_str().expect("path is UTF-8"),
+        "--data-dir",
+        data.path().to_str().expect("path is UTF-8"),
+    ]);
+    let oversize_stdout = text(&oversize_output.stdout);
+    let oversize_stderr = text(&oversize_output.stderr);
+    assert_eq!(
+        oversize_output.status.code(),
+        Some(1),
+        "an undelivered oversize scan report must exit 1; stdout: {oversize_stdout}; stderr: {oversize_stderr}"
+    );
+    assert!(
+        oversize_stdout.contains("We couldn't check this file"),
+        "stdout must contain the household unknown verdict phrase: {oversize_stdout}"
+    );
+    assert!(
+        oversize_stdout.contains("The file is too large to check."),
+        "stdout must contain the plain-language size-cap reason line: {oversize_stdout}"
+    );
+    assert!(
+        oversize_stderr.to_lowercase().contains("could not be sent"),
+        "stderr must warn that the oversize result could not be sent: {oversize_stderr}"
+    );
+    for banned in [
+        "Verdict",
+        "Evidence",
+        "Rule",
+        "Hash",
+        "ScanReport",
+        "YARA",
+        "EICAR",
+        "Artifact",
+    ] {
+        assert!(
+            !oversize_stdout.contains(banned),
+            "oversize stdout must not expose internal term {banned:?}: {oversize_stdout}"
+        );
+    }
 }
