@@ -11,7 +11,82 @@
 
 use std::error::Error;
 
-use crate::shared::{DeviceId, HouseholdId, Timestamp};
+use crate::detection::Verdict;
+use crate::shared::{ArtifactPath, DeviceId, FileHash, HouseholdId, Timestamp};
+
+/// An immutable telemetry record of one scan completed by a device.
+///
+/// A report carries the device that scanned an artifact, the artifact's path,
+/// size, optional SHA-256 fingerprint, the verdict derived during detection,
+/// and the device-reported scan instant. Reports have no mutators; history is
+/// append-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanReport {
+    device_id: DeviceId,
+    path: ArtifactPath,
+    file_size: u64,
+    file_hash: Option<FileHash>,
+    verdict: Verdict,
+    scanned_at: Timestamp,
+}
+
+impl ScanReport {
+    /// Creates a scan report from its recorded fields.
+    #[must_use]
+    pub fn new(
+        device_id: DeviceId,
+        path: ArtifactPath,
+        file_size: u64,
+        file_hash: Option<FileHash>,
+        verdict: Verdict,
+        scanned_at: Timestamp,
+    ) -> Self {
+        Self {
+            device_id,
+            path,
+            file_size,
+            file_hash,
+            verdict,
+            scanned_at,
+        }
+    }
+
+    /// Returns the device that produced the report.
+    #[must_use]
+    pub const fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    /// Returns the scanned artifact's path.
+    #[must_use]
+    pub const fn path(&self) -> &ArtifactPath {
+        &self.path
+    }
+
+    /// Returns the scanned artifact's size in bytes.
+    #[must_use]
+    pub const fn file_size(&self) -> u64 {
+        self.file_size
+    }
+
+    /// Returns the scanned artifact's content hash, when one was computed.
+    #[must_use]
+    pub const fn file_hash(&self) -> Option<FileHash> {
+        self.file_hash
+    }
+
+    /// Returns the verdict derived from the scan's evidence.
+    #[must_use]
+    pub const fn verdict(&self) -> &Verdict {
+        &self.verdict
+    }
+
+    /// Returns the device-reported scan instant.
+    #[must_use]
+    pub const fn scanned_at(&self) -> Timestamp {
+        self.scanned_at
+    }
+}
 
 /// The inputs status evaluation needs for one device.
 ///

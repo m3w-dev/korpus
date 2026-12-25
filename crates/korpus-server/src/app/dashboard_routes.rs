@@ -1,15 +1,18 @@
 //! Protected dashboard routes, view-model assembly, and issued-code map
 //! helpers.
 
+use std::collections::HashMap;
+
 use axum::Form;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
+use korpus_domain::detection::{Classification, Evidence, NotEvaluatedReason};
 use korpus_domain::shared::{DeviceId, Timestamp};
-use korpus_domain::telemetry::{DeviceStatus, HouseholdStatus};
+use korpus_domain::telemetry::{DeviceStatus, HouseholdStatus, ScanReport};
 use tower_sessions::Session;
 
-use crate::dashboard::{DashboardView, DeviceCounts, DeviceRow};
+use crate::dashboard::{DashboardView, DeviceCounts, DeviceRow, ScanResultRow};
 use crate::service;
 use crate::store::StoreError;
 
@@ -129,8 +132,10 @@ async fn render_dashboard(
 
     let mut device_counts = DeviceCounts::default();
     let mut rows = Vec::with_capacity(dashboard.devices.len());
+    let mut device_names = HashMap::with_capacity(dashboard.devices.len());
     for overview in &dashboard.devices {
         let device = &overview.device;
+        device_names.insert(device.id(), device.name().to_owned());
         let status = overview.status;
         match status {
             Some(DeviceStatus::Protected) => device_counts.protected += 1,
@@ -150,6 +155,12 @@ async fn render_dashboard(
         });
     }
 
+    let scan_results = dashboard
+        .recent_scan_reports
+        .iter()
+        .map(|report| scan_result_row(report, &device_names, now))
+        .collect();
+
     let csrf_token = session_csrf(session).await?;
     let flash = session
         .remove::<String>(FLASH_KEY)
@@ -160,6 +171,7 @@ async fn render_dashboard(
         household_status,
         device_counts,
         devices: rows,
+        scan_results,
         issued_code,
         server_address: state.server_address.clone(),
         server_fingerprint: state.server_fingerprint.clone(),
@@ -168,6 +180,96 @@ async fn render_dashboard(
         error: None,
     };
     Ok(render(&view)?.into_response())
+}
+
+/// Builds one rendered scan-result row from a domain scan report.
+fn scan_result_row(
+    report: &ScanReport,
+    device_names: &HashMap<DeviceId, String>,
+    now: Timestamp,
+) -> ScanResultRow {
+    let evidence = report.verdict().evidence();
+    let reason_phrase = match evidence {
+        Evidence::NotEvaluated(reason) => Some(not_evaluated_phrase(*reason).to_owned()),
+        _ => None,
+    };
+    let known_threat = match evidence {
+        Evidence::RuleMatch(matched) => Some(matched.rule_id.as_str().to_owned()),
+        _ => None,
+    };
+    let device_name = device_names
+        .get(&report.device_id())
+        .map_or_else(|| "This device".to_owned(), Clone::clone);
+    ScanResultRow {
+        device_name,
+        file_name: file_name(report.path().as_str()),
+        verdict_phrase: verdict_phrase(report.verdict().classification()).to_owned(),
+        reason_phrase,
+        scanned_phrase: Some(scanned_phrase(report.scanned_at(), now)),
+        fingerprint: report.file_hash().map(|hash| hex::encode(hash.as_bytes())),
+        known_threat,
+        file_path: report.path().as_str().to_owned(),
+    }
+}
+
+/// Maps a verdict classification to the household-facing phrase.
+fn verdict_phrase(classification: Classification) -> &'static str {
+    match classification {
+        Classification::KnownMalware => "Dangerous file",
+        Classification::Suspicious => "Looks risky",
+        Classification::Clean => "No threats found",
+        Classification::Unknown => "We couldn't check this file",
+    }
+}
+
+/// Maps a not-evaluated reason to a plain-language household explanation.
+fn not_evaluated_phrase(reason: NotEvaluatedReason) -> &'static str {
+    match reason {
+        NotEvaluatedReason::SizeCap => "The file is too large to check.",
+        NotEvaluatedReason::TimeCap => "Checking the file took too long.",
+        NotEvaluatedReason::ConcurrencyCap => "The device was busy checking other files.",
+        NotEvaluatedReason::ReadError => "The file could not be read.",
+    }
+}
+
+/// Returns the final path component, splitting on either path separator.
+fn file_name(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(path)
+        .to_owned()
+}
+
+/// Describes when a file was scanned, in household language.
+fn scanned_phrase(scanned_at: Timestamp, now: Timestamp) -> String {
+    let age = now.as_secs().saturating_sub(scanned_at.as_secs());
+    match age {
+        age if age < 60 => "Scanned just now".to_owned(),
+        age if age < 3_600 => {
+            let minutes = age / 60;
+            if minutes == 1 {
+                "Scanned 1 minute ago".to_owned()
+            } else {
+                format!("Scanned {minutes} minutes ago")
+            }
+        }
+        age if age < 86_400 => {
+            let hours = age / 3_600;
+            if hours == 1 {
+                "Scanned 1 hour ago".to_owned()
+            } else {
+                format!("Scanned {hours} hours ago")
+            }
+        }
+        age => {
+            let days = age / 86_400;
+            if days == 1 {
+                "Scanned 1 day ago".to_owned()
+            } else {
+                format!("Scanned {days} days ago")
+            }
+        }
+    }
 }
 
 /// Maps a derived device status to the household-facing phrase.

@@ -7,18 +7,22 @@
 //! client in the binary or by a fake in tests.
 //!
 //! The library is split into configuration, error, enrollment, heartbeat,
-//! transport, and CLI modules; the crate root re-exports the public API used by
-//! callers and tests.
+//! scan, transport, and CLI modules; the crate root re-exports the public API
+//! used by callers and tests.
 
 pub mod cli;
 mod config;
 mod enrollment;
 mod errors;
 mod heartbeat;
+mod rules;
+mod scan;
 mod transport;
 
 pub use config::{AgentConfig, AgentPaths, load_config, save_config};
 pub use enrollment::enroll;
 pub use errors::AgentError;
 pub use heartbeat::heartbeat_once;
+pub use rules::baseline_rule_set;
+pub use scan::{ScanEngine, ScanOutcome, ScanPermit, ScanSlots, report_scan};
 pub use transport::{Transport, TransportError, TransportResponse};

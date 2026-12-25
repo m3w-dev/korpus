@@ -9,7 +9,7 @@
 use korpus_domain::fleet::{Device, Heartbeat};
 use korpus_domain::shared::{DeviceId, HouseholdId, Timestamp};
 use korpus_domain::telemetry::{
-    DeviceSnapshot, DeviceStatus, HouseholdStatus, StatusThresholds, device_status,
+    DeviceSnapshot, DeviceStatus, HouseholdStatus, ScanReport, StatusThresholds, device_status,
     household_status,
 };
 
@@ -17,6 +17,9 @@ use crate::store::{Store, StoreError};
 
 /// How long an issued setup code stays valid, in seconds.
 const SETUP_CODE_TTL_SECS: i64 = 900;
+
+/// How many recent scan reports the dashboard read model includes.
+const DASHBOARD_SCAN_REPORT_LIMIT: usize = 20;
 
 /// One household device together with its domain-derived status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +40,9 @@ pub struct DashboardReadModel {
     /// Every device in the household, including revoked devices, oldest
     /// enrollment first.
     pub devices: Vec<DeviceOverview>,
+    /// The household's newest scan reports, newest appended first, up to
+    /// twenty.
+    pub recent_scan_reports: Vec<ScanReport>,
 }
 
 /// Issues a single-use enrollment token for `household_id` and returns its
@@ -112,6 +118,23 @@ pub async fn record_heartbeat(
     store.record_heartbeat(device_id, heartbeat, now).await
 }
 
+/// Records a scan report from `household_id`.
+///
+/// Reports are append-only; the store inserts a new row and never updates or
+/// deletes earlier ones.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] when the write fails.
+pub async fn record_scan_report(
+    store: &Store,
+    household_id: HouseholdId,
+    report: &ScanReport,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    store.insert_scan_report(household_id, report, now).await
+}
+
 /// Revokes a device in `household_id` and returns its updated state.
 ///
 /// # Errors
@@ -132,19 +155,23 @@ pub async fn revoke_device(
 
 /// Builds the dashboard read model for `household_id` at `now`.
 ///
-/// The model contains the stored devices and their domain-derived statuses;
-/// presentation phrases and view models are left to the shell.
+/// The model contains the stored devices and their domain-derived statuses,
+/// together with the household's newest scan reports. Presentation phrases and
+/// view models are left to the shell.
 ///
 /// # Errors
 ///
-/// Returns [`StoreError::Database`] when the device read fails or a stored row
-/// cannot be decoded.
+/// Returns [`StoreError::Database`] when a device or scan report read fails or
+/// a stored row cannot be decoded.
 pub async fn dashboard(
     store: &Store,
     household_id: HouseholdId,
     now: Timestamp,
 ) -> Result<DashboardReadModel, StoreError> {
     let devices = store.list_devices(household_id).await?;
+    let recent_scan_reports = store
+        .recent_scan_reports(household_id, DASHBOARD_SCAN_REPORT_LIMIT)
+        .await?;
     let thresholds = StatusThresholds::default();
     let snapshots: Vec<DeviceSnapshot> = devices.iter().map(snapshot_of).collect();
     let household_status = household_status(&snapshots, now, &thresholds);
@@ -161,6 +188,7 @@ pub async fn dashboard(
     Ok(DashboardReadModel {
         household_status,
         devices,
+        recent_scan_reports,
     })
 }
 

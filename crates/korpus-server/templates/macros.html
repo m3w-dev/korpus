@@ -1,0 +1,79 @@
+{% macro status_badge(status_phrase, removed=false) %}
+{% if removed %}
+<span class="badge badge-removed">Removed</span>
+{% elif status_phrase == "Protected" %}
+<span class="badge" data-status="{{ status_phrase }}"><img class="korpus-icon" src="/assets/icons/shield-check.svg" alt="" aria-hidden="true" width="16" height="16">{{ status_phrase }}</span>
+{% elif status_phrase == "Needs attention" %}
+<span class="badge" data-status="{{ status_phrase }}"><img class="korpus-icon" src="/assets/icons/alert-triangle.svg" alt="" aria-hidden="true" width="16" height="16">{{ status_phrase }}</span>
+{% elif status_phrase == "Action needed" %}
+<span class="badge" data-status="{{ status_phrase }}"><img class="korpus-icon" src="/assets/icons/alert-triangle.svg" alt="" aria-hidden="true" width="16" height="16">{{ status_phrase }}</span>
+{% else %}
+<span class="badge" data-status="{{ status_phrase }}">{{ status_phrase }}</span>
+{% endif %}
+{% endmacro %}
+
+{% macro device_row(device, csrf_token) %}
+<tr{% if device.is_removed %} class="is-removed"{% endif %}>
+  <td data-label="Device">
+    <span class="device-label">
+      <img class="korpus-icon" src="/assets/icons/device-desktop.svg" alt="" aria-hidden="true" width="16" height="16">
+      <span class="device-name">{{ device.name }}</span>
+    </span>
+    {% if let Some(revoke_action) = device.revoke_action.as_deref() %}
+    <details class="remove">
+      <summary>Remove device</summary>
+      <p>Remove {{ device.name }}? It will stop reporting until you add it again.</p>
+      <form method="post" action="{{ revoke_action }}">
+        <input type="hidden" name="csrf" value="{{ csrf_token }}">
+        <button class="btn btn-danger btn-sm" type="submit">Remove device</button>
+      </form>
+    </details>
+    {% endif %}
+  </td>
+  <td data-label="Status">
+    {{ status_badge(device.status_phrase, device.is_removed) }}
+  </td>
+  <td data-label="Last seen">{{ device.last_seen_phrase }}</td>
+</tr>
+{% endmacro %}
+
+{% macro scan_result_row(result) %}
+<li class="scan-result">
+  <div class="scan-result-summary">
+    <p class="scan-result-file">{{ result.file_name }}</p>
+    <p class="scan-result-meta">
+      <span class="scan-result-device">{{ result.device_name }}</span>
+      <span class="scan-result-phrase">{{ result.verdict_phrase }}</span>
+    </p>
+    {% if let Some(reason) = result.reason_phrase.as_deref() %}
+    <p class="scan-result-reason">{{ reason }}</p>
+    {% endif %}
+    {% if let Some(scanned) = result.scanned_phrase.as_deref() %}
+    <p class="scan-result-time">{{ scanned }}</p>
+    {% endif %}
+  </div>
+  <details class="scan-result-details">
+    <summary>Details</summary>
+    {% if let Some(fingerprint) = result.fingerprint.as_deref() %}
+    <p><span class="field-label">File fingerprint</span> <code class="code-inline">{{ fingerprint }}</code></p>
+    {% endif %}
+    {% if let Some(known_threat) = result.known_threat.as_deref() %}
+    <p><span class="field-label">Known threat</span> <code class="code-inline">{{ known_threat }}</code></p>
+    {% endif %}
+    <p><span class="field-label">File path</span> <code class="code-inline">{{ result.file_path }}</code></p>
+  </details>
+</li>
+{% endmacro %}
+
+{% macro setup_code_panel(issued_code, server_address, server_fingerprint) %}
+<div class="setup-code">
+  <p>
+    <img class="korpus-icon" src="/assets/icons/file-search.svg" alt="" aria-hidden="true" width="16" height="16">
+    <span class="field-label">Setup code</span>
+    <code class="code-inline">{{ issued_code }}</code>
+  </p>
+  <p>On the device, run:</p>
+  <pre><code>korpus-agent enroll --server {{ server_address }} --code {{ issued_code }} --pin {{ server_fingerprint }}</code></pre>
+  <p>This code works once. It expires in 15 minutes.</p>
+</div>
+{% endmacro %}

@@ -10,6 +10,7 @@
 //! the listener presents.
 
 pub mod app;
+mod assets;
 pub mod auth;
 pub mod dashboard;
 pub mod service;

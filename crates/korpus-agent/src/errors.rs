@@ -20,6 +20,10 @@ pub enum AgentError {
     InvalidResponse,
     /// The server refused a heartbeat from this device.
     HeartbeatRejected(String),
+    /// The server refused a scan report from this device.
+    ScanRejected(String),
+    /// A local scan or scan setup step failed.
+    ScanFailed(String),
     /// The server reports that this device has been revoked.
     DeviceRevoked,
     /// The server does not recognize this device.
@@ -45,6 +49,10 @@ impl AgentError {
             }
             Self::Io(_) | Self::InvalidResponse => "Setup failed. Try again.",
             Self::HeartbeatRejected(_) => "The server refused this heartbeat. Try again.",
+            Self::ScanRejected(_) => "The server refused to save this file's result. Try again.",
+            Self::ScanFailed(_) => {
+                "The file could not be checked. Check that it exists and can be read."
+            }
             Self::DeviceRevoked => {
                 "This device was removed. Ask the household admin to add it again."
             }
@@ -65,6 +73,8 @@ impl fmt::Display for AgentError {
             Self::Io(message) => write!(f, "I/O failure: {message}"),
             Self::InvalidResponse => f.write_str("the server returned an invalid response"),
             Self::HeartbeatRejected(message) => write!(f, "the heartbeat was rejected: {message}"),
+            Self::ScanRejected(message) => write!(f, "the scan report was rejected: {message}"),
+            Self::ScanFailed(message) => write!(f, "scan failure: {message}"),
             Self::DeviceRevoked => f.write_str("the device was revoked"),
             Self::UnknownDevice => f.write_str("the device is not registered"),
         }

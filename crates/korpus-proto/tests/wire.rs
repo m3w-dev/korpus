@@ -157,3 +157,243 @@ fn t_010f_version_constants_and_headers() {
         "signed heartbeats must bind the /v1/heartbeat path"
     );
 }
+
+/// T-010g scan report request and response round-trip.
+#[test]
+fn t_010g_scan_report_round_trip() {
+    fn assert_serde_payload_traits<
+        T: std::fmt::Debug + Clone + PartialEq + Eq + serde::Serialize + serde::de::DeserializeOwned,
+    >() {
+    }
+
+    assert_serde_payload_traits::<v1::ScanReportRequest>();
+    assert_serde_payload_traits::<v1::ScanReportResponse>();
+    assert_payload_traits::<v1::ScanVerdict>();
+    assert_payload_traits::<v1::ScanEvidence>();
+    assert_payload_traits::<v1::NotEvaluatedReason>();
+
+    let request = v1::ScanReportRequest {
+        device_id: "device-abc".to_owned(),
+        scanned_at: 1_700_000_010,
+        path: "/home/user/Downloads/archive.zip".to_owned(),
+        file_size: 4_096,
+        file_hash: Some("64-lowercase-hex".to_owned()),
+        verdict: v1::ScanVerdict::KnownMalware,
+        evidence: v1::ScanEvidence::HashMatch {
+            hash: "deadbeef".to_owned(),
+        },
+    };
+    let request_json = serde_json::to_string(&request).expect("serialize scan report request");
+    assert!(
+        request_json.contains("\"file_hash\":\"64-lowercase-hex\""),
+        "expected file_hash in serialized request: {request_json}"
+    );
+    let decoded_request: v1::ScanReportRequest =
+        serde_json::from_str(&request_json).expect("deserialize scan report request");
+    assert_eq!(request, decoded_request);
+    assert_eq!(
+        decoded_request.file_hash,
+        Some("64-lowercase-hex".to_owned())
+    );
+
+    let response = v1::ScanReportResponse {
+        server_time: 1_700_000_015,
+    };
+    let response_json = serde_json::to_string(&response).expect("serialize scan report response");
+    let decoded_response: v1::ScanReportResponse =
+        serde_json::from_str(&response_json).expect("deserialize scan report response");
+    assert_eq!(response, decoded_response);
+}
+
+/// T-010h scan report request round-trip with absent file hash.
+#[test]
+fn t_010h_scan_report_request_without_file_hash_round_trip() {
+    let request = v1::ScanReportRequest {
+        device_id: "device-abc".to_owned(),
+        scanned_at: 1_700_000_010,
+        path: "/home/user/Downloads/archive.zip".to_owned(),
+        file_size: 4_096,
+        file_hash: None,
+        verdict: v1::ScanVerdict::Unknown,
+        evidence: v1::ScanEvidence::NotEvaluated {
+            reason: v1::NotEvaluatedReason::ReadError,
+        },
+    };
+    let request_json = serde_json::to_string(&request).expect("serialize scan report request");
+    let decoded_request: v1::ScanReportRequest =
+        serde_json::from_str(&request_json).expect("deserialize scan report request");
+    assert_eq!(request, decoded_request);
+    assert_eq!(decoded_request.file_hash, None);
+}
+
+/// T-011a scan verdict codes are stable snake_case and unknown codes are rejected.
+#[test]
+fn t_011a_scan_verdict_codes() {
+    let cases = [
+        (v1::ScanVerdict::KnownMalware, "known_malware"),
+        (v1::ScanVerdict::Suspicious, "suspicious"),
+        (v1::ScanVerdict::Clean, "clean"),
+        (v1::ScanVerdict::Unknown, "unknown"),
+    ];
+
+    for (verdict, expected) in cases {
+        let json = serde_json::to_string(&verdict).expect("serialize scan verdict");
+        assert_eq!(json, format!("\"{expected}\""));
+        let decoded: v1::ScanVerdict =
+            serde_json::from_str(&json).expect("deserialize scan verdict");
+        assert_eq!(verdict, decoded);
+    }
+
+    let unknown: Result<v1::ScanVerdict, _> = serde_json::from_str("\"not_a_verdict\"");
+    assert!(
+        unknown.is_err(),
+        "unknown verdict codes must be rejected on decode"
+    );
+}
+
+/// T-011b scan evidence kinds are stable snake_case and unknown kinds are rejected.
+#[test]
+fn t_011b_scan_evidence_kinds() {
+    let cases = [
+        (
+            v1::ScanEvidence::HashMatch {
+                hash: "deadbeef".to_owned(),
+            },
+            serde_json::json!({ "kind": "hash_match", "hash": "deadbeef" }),
+        ),
+        (
+            v1::ScanEvidence::RuleMatch {
+                rule_id: "rule-42".to_owned(),
+                offset: 128,
+            },
+            serde_json::json!({ "kind": "rule_match", "rule_id": "rule-42", "offset": 128 }),
+        ),
+        (
+            v1::ScanEvidence::NoMatch,
+            serde_json::json!({ "kind": "no_match" }),
+        ),
+        (
+            v1::ScanEvidence::NotEvaluated {
+                reason: v1::NotEvaluatedReason::SizeCap,
+            },
+            serde_json::json!({ "kind": "not_evaluated", "reason": "size_cap" }),
+        ),
+    ];
+
+    for (evidence, expected) in cases {
+        let json = serde_json::to_value(&evidence).expect("serialize scan evidence");
+        assert_eq!(json, expected);
+        let decoded: v1::ScanEvidence =
+            serde_json::from_value(json).expect("deserialize scan evidence");
+        assert_eq!(evidence, decoded);
+    }
+
+    let unknown: Result<v1::ScanEvidence, _> = serde_json::from_str(r#"{"kind":"not_a_kind"}"#);
+    assert!(
+        unknown.is_err(),
+        "unknown evidence kinds must be rejected on decode"
+    );
+}
+
+/// T-011c not-evaluated reasons are stable snake_case and unknown reasons are rejected.
+#[test]
+fn t_011c_not_evaluated_reason_codes() {
+    let cases = [
+        (v1::NotEvaluatedReason::SizeCap, "size_cap"),
+        (v1::NotEvaluatedReason::TimeCap, "time_cap"),
+        (v1::NotEvaluatedReason::ConcurrencyCap, "concurrency_cap"),
+        (v1::NotEvaluatedReason::ReadError, "read_error"),
+    ];
+
+    for (reason, expected) in cases {
+        let json = serde_json::to_string(&reason).expect("serialize not-evaluated reason");
+        assert_eq!(json, format!("\"{expected}\""));
+        let decoded: v1::NotEvaluatedReason =
+            serde_json::from_str(&json).expect("deserialize not-evaluated reason");
+        assert_eq!(reason, decoded);
+    }
+
+    let unknown: Result<v1::NotEvaluatedReason, _> = serde_json::from_str("\"not_a_reason\"");
+    assert!(
+        unknown.is_err(),
+        "unknown not-evaluated reasons must be rejected on decode"
+    );
+}
+
+/// T-012 unknown JSON fields are tolerated on scan report request decode.
+#[test]
+fn t_012_scan_report_request_unknown_fields_tolerated() {
+    let json = r#"{
+        "device_id": "device-abc",
+        "scanned_at": 1700000010,
+        "path": "/home/user/Downloads/archive.zip",
+        "file_size": 4096,
+        "verdict": "clean",
+        "evidence": { "kind": "no_match" },
+        "future_field": true
+    }"#;
+
+    let decoded: v1::ScanReportRequest =
+        serde_json::from_str(json).expect("unknown fields must be tolerated");
+    assert_eq!(
+        decoded,
+        v1::ScanReportRequest {
+            device_id: "device-abc".to_owned(),
+            scanned_at: 1_700_000_010,
+            path: "/home/user/Downloads/archive.zip".to_owned(),
+            file_size: 4_096,
+            file_hash: None,
+            verdict: v1::ScanVerdict::Clean,
+            evidence: v1::ScanEvidence::NoMatch,
+        }
+    );
+}
+
+/// T-012b scan report request omitting file_hash decodes to None (older peers).
+#[test]
+fn t_012b_scan_report_request_missing_file_hash_defaults_to_none() {
+    let json = r#"{
+        "device_id": "device-abc",
+        "scanned_at": 1700000010,
+        "path": "/home/user/Downloads/archive.zip",
+        "file_size": 4096,
+        "verdict": "clean",
+        "evidence": { "kind": "no_match" }
+    }"#;
+
+    let decoded: v1::ScanReportRequest =
+        serde_json::from_str(json).expect("missing optional file_hash must be tolerated");
+    assert_eq!(decoded.file_hash, None);
+    assert_eq!(
+        decoded,
+        v1::ScanReportRequest {
+            device_id: "device-abc".to_owned(),
+            scanned_at: 1_700_000_010,
+            path: "/home/user/Downloads/archive.zip".to_owned(),
+            file_size: 4_096,
+            file_hash: None,
+            verdict: v1::ScanVerdict::Clean,
+            evidence: v1::ScanEvidence::NoMatch,
+        }
+    );
+}
+
+/// T-013 scan report path constant, distinct from heartbeat, bound to POST.
+#[test]
+fn t_013_scan_report_path_constant() {
+    assert_eq!(
+        v1::SCAN_REPORT_PATH,
+        "/v1/scan-reports",
+        "scan reports must bind the /v1/scan-reports path"
+    );
+    assert_ne!(
+        v1::SCAN_REPORT_PATH,
+        v1::HEARTBEAT_PATH,
+        "scan reports must not reuse the heartbeat path"
+    );
+    assert_eq!(
+        v1::SIGNED_METHOD,
+        "POST",
+        "signed device requests must bind the POST method"
+    );
+}
