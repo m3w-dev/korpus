@@ -24,6 +24,9 @@ pub const SIGNED_METHOD: &str = "POST";
 /// Request path bound into every heartbeat signature.
 pub const HEARTBEAT_PATH: &str = "/v1/heartbeat";
 
+/// Request path bound into every scan-report signature.
+pub const SCAN_REPORT_PATH: &str = "/v1/scan-reports";
+
 /// Enrollment request sent by an agent to claim a household.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentRequest {
@@ -62,6 +65,83 @@ pub struct HeartbeatRequest {
 pub struct HeartbeatResponse {
     /// Server time when the response was produced, in Unix seconds.
     pub server_time: i64,
+}
+
+/// Scan report request sent by an enrolled device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanReportRequest {
+    /// Identifier of the calling device.
+    pub device_id: String,
+    /// Client time when the scan completed, in Unix seconds.
+    pub scanned_at: i64,
+    /// Path of the scanned file on the device.
+    pub path: String,
+    /// Size of the scanned file in bytes.
+    pub file_size: u64,
+    /// Classification produced by the scan.
+    pub verdict: ScanVerdict,
+    /// Basis for the verdict.
+    pub evidence: ScanEvidence,
+}
+
+/// Successful scan report response returned by the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanReportResponse {
+    /// Server time when the response was produced, in Unix seconds.
+    pub server_time: i64,
+}
+
+/// Classification produced by a scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanVerdict {
+    /// The scan matched known malware.
+    KnownMalware,
+    /// The scan found suspicious content.
+    Suspicious,
+    /// The scan found no threat.
+    Clean,
+    /// The scan could not determine a classification.
+    Unknown,
+}
+
+/// Evidence supporting a scan verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScanEvidence {
+    /// A file hash matched a known-malware signature.
+    HashMatch {
+        /// Matched hash value.
+        hash: String,
+    },
+    /// A content rule matched at a known offset.
+    RuleMatch {
+        /// Identifier of the matched rule.
+        rule_id: String,
+        /// Byte offset of the match within the file.
+        offset: u64,
+    },
+    /// No signature or rule matched.
+    NoMatch,
+    /// The file was not evaluated.
+    NotEvaluated {
+        /// Reason the file was not evaluated.
+        reason: NotEvaluatedReason,
+    },
+}
+
+/// Reason a file was not evaluated during a scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotEvaluatedReason {
+    /// The file exceeded the size cap.
+    SizeCap,
+    /// The scan exceeded the time cap.
+    TimeCap,
+    /// The scan was skipped due to a concurrency cap.
+    ConcurrencyCap,
+    /// The file could not be read.
+    ReadError,
 }
 
 /// Machine-readable error payload returned on failure.
