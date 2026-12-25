@@ -1,5 +1,6 @@
 //! On-demand file scanning, resource caps, concurrency slots, and reporting.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::Path;
@@ -60,7 +61,10 @@ impl ScanSlots {
     /// slot is currently held.
     #[must_use]
     pub fn try_acquire(&self) -> Option<ScanPermit<'_>> {
-        let mut active = self.active.lock().ok()?;
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if *active >= self.max_concurrent {
             return None;
         }
@@ -70,9 +74,11 @@ impl ScanSlots {
 
     /// Releases one previously claimed slot.
     fn release(&self) {
-        if let Ok(mut active) = self.active.lock() {
-            *active = active.saturating_sub(1);
-        }
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
     }
 }
 
@@ -126,7 +132,18 @@ impl ScanEngine {
                     ))
                 })?;
             }
-            Some(compiler.build())
+            let compiled = compiler.build();
+            let identifiers: HashSet<&str> =
+                compiled.iter().map(|rule| rule.identifier()).collect();
+            for rule in rule_set.rules() {
+                if !identifiers.contains(rule.id().as_str()) {
+                    return Err(AgentError::ScanFailed(format!(
+                        "rule {} did not compile to a YARA rule with that identifier",
+                        rule.id().as_str()
+                    )));
+                }
+            }
+            Some(compiled)
         };
         let slots = ScanSlots::new(limits.max_concurrent_scans);
         Ok(Self {
@@ -154,10 +171,11 @@ impl ScanEngine {
     /// # Errors
     ///
     /// Returns [`AgentError::ScanFailed`] when the path is missing, is not a
-    /// regular file, cannot be opened, or cannot be represented as an
-    /// [`ArtifactPath`].
+    /// regular file, cannot be opened, cannot be represented as an
+    /// [`ArtifactPath`], or when YARA scanning fails for a reason other than
+    /// the time cap.
     pub fn scan_file(&self, path: &Path) -> Result<ScanOutcome, AgentError> {
-        let start = (self.elapsed)();
+        let _ = (self.elapsed)();
 
         let metadata = fs::metadata(path).map_err(|error| {
             AgentError::ScanFailed(format!("could not inspect {}: {error}", path.display()))
@@ -175,22 +193,6 @@ impl ScanEngine {
             .ok_or_else(|| AgentError::ScanFailed("the path cannot be represented".to_owned()))?;
         let file_size = metadata.len();
 
-        let Some(_permit) = self.slots.try_acquire() else {
-            return Ok(unknown_outcome(
-                artifact_path,
-                file_size,
-                NotEvaluatedReason::ConcurrencyCap,
-            ));
-        };
-
-        if start >= self.limits.max_duration || (self.elapsed)() >= self.limits.max_duration {
-            return Ok(unknown_outcome(
-                artifact_path,
-                file_size,
-                NotEvaluatedReason::TimeCap,
-            ));
-        }
-
         if file_size > self.limits.max_bytes {
             return Ok(unknown_outcome(
                 artifact_path,
@@ -199,6 +201,23 @@ impl ScanEngine {
             ));
         }
 
+        let mut last_elapsed = (self.elapsed)();
+        if last_elapsed >= self.limits.max_duration {
+            return Ok(unknown_outcome(
+                artifact_path,
+                file_size,
+                NotEvaluatedReason::TimeCap,
+            ));
+        }
+
+        let Some(_permit) = self.slots.try_acquire() else {
+            return Ok(unknown_outcome(
+                artifact_path,
+                file_size,
+                NotEvaluatedReason::ConcurrencyCap,
+            ));
+        };
+
         let mut file = fs::File::open(path).map_err(|error| {
             AgentError::ScanFailed(format!("could not open {}: {error}", path.display()))
         })?;
@@ -206,6 +225,7 @@ impl ScanEngine {
         let mut hasher = Sha256::new();
         let mut content = Vec::new();
         let mut buffer = vec![0u8; CHUNK_SIZE];
+        let mut total = 0u64;
         loop {
             let read = match file.read(&mut buffer) {
                 Ok(0) => break,
@@ -219,11 +239,22 @@ impl ScanEngine {
                     ));
                 }
             };
+            let next_total = total.saturating_add(read as u64);
+            if next_total > self.limits.max_bytes {
+                let actual_size = file.metadata().map_or(file_size, |metadata| metadata.len());
+                return Ok(unknown_outcome(
+                    artifact_path,
+                    actual_size,
+                    NotEvaluatedReason::SizeCap,
+                ));
+            }
+            total = next_total;
             hasher.update(&buffer[..read]);
             if self.rules.is_some() {
                 content.extend_from_slice(&buffer[..read]);
             }
-            if (self.elapsed)() >= self.limits.max_duration {
+            last_elapsed = (self.elapsed)();
+            if last_elapsed >= self.limits.max_duration {
                 return Ok(unknown_outcome(
                     artifact_path,
                     file_size,
@@ -239,15 +270,30 @@ impl ScanEngine {
 
         let mut matches = Vec::new();
         if let Some(rules) = &self.rules {
+            let remaining = self.limits.max_duration.saturating_sub(last_elapsed);
+            if remaining.is_zero() {
+                return Ok(unknown_outcome(
+                    artifact_path,
+                    file_size,
+                    NotEvaluatedReason::TimeCap,
+                ));
+            }
             let mut scanner = yara_x::Scanner::new(rules);
+            scanner.set_timeout(remaining);
             let results = match scanner.scan(&content) {
                 Ok(results) => results,
-                Err(_) => {
+                Err(yara_x::ScanError::Timeout) => {
                     return Ok(unknown_outcome(
                         artifact_path,
                         file_size,
                         NotEvaluatedReason::TimeCap,
                     ));
+                }
+                Err(error) => {
+                    return Err(AgentError::ScanFailed(format!(
+                        "could not scan {}: {error}",
+                        path.display()
+                    )));
                 }
             };
             for rule in results.matching_rules() {

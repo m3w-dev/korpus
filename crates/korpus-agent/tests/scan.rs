@@ -13,9 +13,10 @@
 //! - T-041: a clean fixture yields clean/no-match.
 //! - T-042: hash-only detection and rule-over-hash precedence.
 //! - T-043: size-cap boundary.
-//! - T-044: time cap from the injected elapsed-time closure.
+//! - T-044: time cap from the injected elapsed-time closure, including a
+//!   mid-read cap that leaves no hash.
 //! - T-045: concurrency cap via the public slot API.
-//! - T-046: signed scan-report wire request.
+//! - T-046: signed scan-report wire request and verdict/evidence mapping.
 //! - T-047: scan-report error mapping and plain-language messages.
 //! - T-048: CLI scan errors exit non-zero without reporting.
 //! - T-049: CLI scan prints the household verdict and warns on report failure.
@@ -186,6 +187,11 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
+}
+
+/// Builds a 32-byte file hash filled with `byte`.
+fn file_hash(byte: u8) -> FileHash {
+    FileHash::from_bytes([byte; 32])
 }
 
 /// Writes `bytes` to `name` inside `dir` and returns its full path.
@@ -434,13 +440,51 @@ fn t_044_time_cap_produces_unknown_verdict() {
         Classification::Unknown,
         "a time-capped scan must be classified as unknown"
     );
-    if let Some(hash) = outcome.file_hash {
-        assert_eq!(
-            hash,
-            FileHash::from_bytes(sha256(content)),
-            "any reported hash must be the whole-file hash, never partial content"
-        );
-    }
+    assert_eq!(
+        outcome.file_hash, None,
+        "a time-capped scan must not report a hash"
+    );
+}
+
+// T-044: a time cap crossed between 64 KiB read chunks also yields
+// Unknown(TimeCap) and leaves no whole-file hash.
+#[test]
+fn t_044b_time_cap_mid_read_leaves_no_hash() {
+    let dir = TempDir::new().expect("create the temp directory");
+    let content = vec![b'a'; 200 * 1024];
+    let path = write_fixture(&dir, "large-clean.bin", &content);
+    let limits = ScanLimits {
+        max_duration: Duration::from_secs(1),
+        ..ScanLimits::default()
+    };
+
+    // The engine calls the elapsed closure once at scan start, once at the
+    // pre-read cap check, and then once after each 64 KiB chunk. Returning zero
+    // for the first two calls and an over-budget duration from the third call
+    // onward trips the cap mid-read rather than up front.
+    let calls = AtomicUsize::new(0);
+    let elapsed: Arc<dyn Fn() -> Duration + Send + Sync> = Arc::new(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(60)
+        }
+    });
+    let engine = ScanEngine::new(baseline_rule_set(), limits, elapsed)
+        .expect("the baseline rule set must compile");
+    let outcome = engine
+        .scan_file(&path)
+        .expect("a mid-read time-capped scan still returns an outcome");
+
+    assert_eq!(
+        outcome.verdict,
+        Verdict::from_evidence(Evidence::NotEvaluated(NotEvaluatedReason::TimeCap)),
+        "crossing the time cap mid-read must yield Unknown(TimeCap)"
+    );
+    assert_eq!(
+        outcome.file_hash, None,
+        "a mid-read time-capped scan must not report a hash of partial content"
+    );
 }
 
 // T-045: the concurrency cap is deterministic through the public slot API.
@@ -671,6 +715,99 @@ async fn t_046b_report_scan_rule_match_outcome() {
         },
         "the evidence names the matched rule and offset"
     );
+}
+
+// T-046: an unevaluated outcome reports unknown with the matching wire reason
+// and no file hash.
+#[tokio::test]
+async fn t_046c_report_scan_not_evaluated_mapping() {
+    let setup = report_setup();
+    let reasons = [
+        (NotEvaluatedReason::SizeCap, v1::NotEvaluatedReason::SizeCap),
+        (NotEvaluatedReason::TimeCap, v1::NotEvaluatedReason::TimeCap),
+        (
+            NotEvaluatedReason::ConcurrencyCap,
+            v1::NotEvaluatedReason::ConcurrencyCap,
+        ),
+        (
+            NotEvaluatedReason::ReadError,
+            v1::NotEvaluatedReason::ReadError,
+        ),
+    ];
+
+    for (reason, wire_reason) in reasons {
+        let outcome = ScanOutcome {
+            path: setup.outcome.path.clone(),
+            file_size: 4096,
+            file_hash: None,
+            verdict: Verdict::from_evidence(Evidence::NotEvaluated(reason)),
+        };
+        let transport = FakeTransport::responding(report_ok());
+        report_scan(&setup.paths, &setup.config, &transport, &outcome, NOW)
+            .await
+            .expect("a 200 report response must succeed");
+
+        let call = transport.take_call();
+        let request = verified_report(&call, NOW);
+        assert_eq!(
+            request.verdict,
+            ScanVerdict::Unknown,
+            "a not-evaluated {reason:?} outcome must report an unknown verdict"
+        );
+        assert_eq!(
+            request.evidence,
+            ScanEvidence::NotEvaluated {
+                reason: wire_reason,
+            },
+            "a not-evaluated {reason:?} outcome must carry its wire reason"
+        );
+        assert_eq!(
+            request.file_hash, None,
+            "a not-evaluated {reason:?} report must not carry a file hash"
+        );
+    }
+    drop(setup.dir);
+}
+
+// T-046: a hash-match outcome reports known_malware with the lowercase hex hash
+// in both evidence and the report fingerprint field.
+#[tokio::test]
+async fn t_046d_report_scan_hash_match_mapping() {
+    let setup = report_setup();
+    let fixture_hash = file_hash(0x5A);
+    let expected_hash = hex::encode(fixture_hash.as_bytes());
+    let outcome = ScanOutcome {
+        path: setup.outcome.path.clone(),
+        file_size: setup.outcome.file_size,
+        file_hash: Some(fixture_hash),
+        verdict: Verdict::from_evidence(Evidence::HashMatch(fixture_hash)),
+    };
+    let transport = FakeTransport::responding(report_ok());
+
+    report_scan(&setup.paths, &setup.config, &transport, &outcome, NOW)
+        .await
+        .expect("a 200 report response must succeed");
+
+    let call = transport.take_call();
+    let request = verified_report(&call, NOW);
+    assert_eq!(
+        request.verdict,
+        ScanVerdict::KnownMalware,
+        "a hash match must report known_malware"
+    );
+    assert_eq!(
+        request.evidence,
+        ScanEvidence::HashMatch {
+            hash: expected_hash.clone(),
+        },
+        "the evidence carries the lowercase hex file hash"
+    );
+    assert_eq!(
+        request.file_hash,
+        Some(expected_hash),
+        "the report fingerprint carries the lowercase hex file hash"
+    );
+    drop(setup.dir);
 }
 
 /// Asserts that an error carries a non-empty household-facing message.

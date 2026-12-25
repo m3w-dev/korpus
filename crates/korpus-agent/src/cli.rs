@@ -161,10 +161,14 @@ async fn scan_command(path: PathBuf, data_dir: PathBuf) -> Result<(), String> {
 
     let transport = HyperTransport::new(&config.pin).map_err(|error| error.to_string())?;
     if let Err(error) = report_scan(&paths, &config, &transport, &outcome, unix_time()).await {
-        return Err(format!(
-            "The scan result could not be sent. {}",
-            error.user_message()
-        ));
+        let message = match &error {
+            AgentError::InvalidResponse => "The server did not respond as expected. Try again.",
+            AgentError::ScanRejected(_) => {
+                "The server refused to save this file's result. Try again."
+            }
+            _ => error.user_message(),
+        };
+        return Err(format!("The scan result could not be sent. {message}"));
     }
     Ok(())
 }
