@@ -59,6 +59,21 @@
 </div>
 {% endif %}
 
+<section class="card panel scan-results" aria-labelledby="scan-results-heading">
+  <div class="card-body">
+    <h2 id="scan-results-heading" class="card-title">Scan results</h2>
+    {% if scan_results.is_empty() %}
+    <p class="scan-results-empty mb-0">No scans yet.</p>
+    {% else %}
+    <ul class="scan-results-list">
+      {% for result in scan_results %}
+      {{ ui::scan_result_row(result) }}
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+</section>
+
 <section class="card panel" aria-labelledby="add-device-heading">
   <div class="card-body">
     <h2 id="add-device-heading" class="card-title">Add a device</h2>

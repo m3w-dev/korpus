@@ -20,6 +20,8 @@ pub struct DashboardView {
     pub device_counts: DeviceCounts,
     /// One row per device, including removed devices.
     pub devices: Vec<DeviceRow>,
+    /// The household's recent scan results, newest first.
+    pub scan_results: Vec<ScanResultRow>,
     /// A setup code to show once, immediately after it is issued.
     pub issued_code: Option<String>,
     /// The address the household agents should enroll against.
@@ -58,6 +60,28 @@ pub struct DeviceRow {
     pub is_removed: bool,
     /// The revoke endpoint for an active device, or `None` when it is removed.
     pub revoke_action: Option<String>,
+}
+
+/// One rendered result in the household scan-results list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanResultRow {
+    /// The household-facing name of the device that scanned the file.
+    pub device_name: String,
+    /// The scanned file's base name.
+    pub file_name: String,
+    /// The household-facing verdict phrase.
+    pub verdict_phrase: String,
+    /// A plain-language reason when the file could not be checked.
+    pub reason_phrase: Option<String>,
+    /// A household phrase describing when the file was scanned.
+    pub scanned_phrase: Option<String>,
+    /// The raw file fingerprint, shown only inside the details disclosure.
+    pub fingerprint: Option<String>,
+    /// The raw known-threat identifier, shown only inside the details
+    /// disclosure when a signature matched.
+    pub known_threat: Option<String>,
+    /// The raw file path, shown only inside the details disclosure.
+    pub file_path: String,
 }
 
 /// The administrator sign-in page.

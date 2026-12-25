@@ -37,6 +37,38 @@
 </tr>
 {% endmacro %}
 
+{% macro scan_result_row(result) %}
+<li class="scan-result">
+  <div class="scan-result-summary">
+    <p class="scan-result-file">{{ result.file_name }}</p>
+    <p class="scan-result-meta">
+      <span class="scan-result-device">{{ result.device_name }}</span>
+      {% if result.verdict_phrase == "We couldn't check this file" %}
+      <span class="scan-result-phrase">We couldn't check this file</span>
+      {% else %}
+      <span class="scan-result-phrase">{{ result.verdict_phrase }}</span>
+      {% endif %}
+    </p>
+    {% if let Some(reason) = result.reason_phrase.as_deref() %}
+    <p class="scan-result-reason">{{ reason }}</p>
+    {% endif %}
+    {% if let Some(scanned) = result.scanned_phrase.as_deref() %}
+    <p class="scan-result-time">{{ scanned }}</p>
+    {% endif %}
+  </div>
+  <details class="scan-result-details">
+    <summary>Details</summary>
+    {% if let Some(fingerprint) = result.fingerprint.as_deref() %}
+    <p><span class="field-label">File fingerprint</span> <code class="code-inline">{{ fingerprint }}</code></p>
+    {% endif %}
+    {% if let Some(known_threat) = result.known_threat.as_deref() %}
+    <p><span class="field-label">Known threat</span> <code class="code-inline">{{ known_threat }}</code></p>
+    {% endif %}
+    <p><span class="field-label">File path</span> <code class="code-inline">{{ result.file_path }}</code></p>
+  </details>
+</li>
+{% endmacro %}
+
 {% macro setup_code_panel(issued_code, server_address, server_fingerprint) %}
 <div class="setup-code">
   <p>
