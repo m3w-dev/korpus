@@ -30,7 +30,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum_login::AuthManagerLayerBuilder;
 use korpus_domain::shared::{Clock, HouseholdId, Timestamp};
-use korpus_proto::v1::HEARTBEAT_PATH;
+use korpus_proto::v1::{HEARTBEAT_PATH, SCAN_REPORT_PATH};
 use time::Duration;
 use tower_governor::GovernorLayer;
 use tower_governor::governor::GovernorConfigBuilder;
@@ -49,7 +49,7 @@ mod extractors;
 
 use auth_routes::{sign_in, sign_in_page, sign_out};
 use dashboard_routes::{admin, create_setup_code, revoke_device_route};
-use device_routes::{enroll, heartbeat};
+use device_routes::{enroll, heartbeat, scan_report};
 
 /// Cookie name used for the administrative session.
 const SESSION_COOKIE_NAME: &str = "korpus_session";
@@ -308,6 +308,7 @@ pub async fn build_router_with_info(
     Ok(Router::new()
         .route("/v1/enroll", post(enroll))
         .route(HEARTBEAT_PATH, post(heartbeat))
+        .route(SCAN_REPORT_PATH, post(scan_report))
         .route("/sign-in", sign_in_routes)
         .route("/sign-out", post(sign_out))
         .route("/admin", get(admin))

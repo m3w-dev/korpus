@@ -21,6 +21,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 mod audit;
 mod devices;
+mod scan_reports;
 mod tokens;
 mod users;
 
