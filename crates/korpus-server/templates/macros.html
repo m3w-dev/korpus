@@ -43,11 +43,7 @@
     <p class="scan-result-file">{{ result.file_name }}</p>
     <p class="scan-result-meta">
       <span class="scan-result-device">{{ result.device_name }}</span>
-      {% if result.verdict_phrase == "We couldn't check this file" %}
-      <span class="scan-result-phrase">We couldn't check this file</span>
-      {% else %}
       <span class="scan-result-phrase">{{ result.verdict_phrase }}</span>
-      {% endif %}
     </p>
     {% if let Some(reason) = result.reason_phrase.as_deref() %}
     <p class="scan-result-reason">{{ reason }}</p>

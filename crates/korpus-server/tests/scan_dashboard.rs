@@ -437,7 +437,20 @@ fn main_content(html: &str) -> &str {
     &html[content_start..end]
 }
 
-/// Strips tags and collapses whitespace in a small HTML fragment.
+/// Decodes basic HTML entities that templates emit for escaped visible text.
+fn decode_html_entities(text: &str) -> String {
+    text.replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&#60;", "<")
+        .replace("&lt;", "<")
+        .replace("&#62;", ">")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+/// Strips tags, decodes basic HTML entities, and collapses whitespace in a
+/// small HTML fragment.
 fn strip_tags(fragment: &str) -> String {
     let mut text = String::new();
     let mut inside_tag = false;
@@ -449,7 +462,8 @@ fn strip_tags(fragment: &str) -> String {
             _ => {}
         }
     }
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    decode_html_entities(&collapsed)
 }
 
 /// Returns every literal `<details>...</details>` block in document order.
@@ -583,7 +597,8 @@ async fn dashboard_body(app: &Router) -> (StatusCode, String) {
 }
 
 // T-060: the dashboard renders a Scan results area with household verdict
-// phrases, each result's device name, and newest-first ordering.
+// phrases, plain-language not-evaluated reasons, relative scan times, each
+// result's device name, and newest-first ordering.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_060_scan_results_render_household_phrases_devices_and_order() {
     let dir = TempDir::new().expect("create a temporary directory");
@@ -653,6 +668,20 @@ async fn t_060_scan_results_render_household_phrases_devices_and_order() {
         scan_results.contains("We couldn't check this file"),
         "an unevaluated report must use the household phrase \"We couldn't check this file\", got:\n{scan_results}"
     );
+    assert!(
+        scan_results.contains("The file is too large to check."),
+        "the size-cap unknown report must show its plain-language reason line, got:\n{scan_results}"
+    );
+    for expected_time in [
+        "Scanned 5 minutes ago",
+        "Scanned 3 minutes ago",
+        "Scanned 1 minute ago",
+    ] {
+        assert!(
+            scan_results.contains(expected_time),
+            "each result row must show its relative scanned time {expected_time:?}, got:\n{scan_results}"
+        );
+    }
 
     let kitchen_count = scan_results.matches(DEVICE_NAME).count();
     assert!(
