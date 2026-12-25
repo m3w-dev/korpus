@@ -1,12 +1,17 @@
 //! Command-line parsing and command execution for the device agent.
 
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
+use korpus_domain::detection::{Classification, Evidence, NotEvaluatedReason, ScanLimits};
 
 use crate::transport::HyperTransport;
-use crate::{AgentError, AgentPaths, enroll, heartbeat_once, load_config};
+use crate::{
+    AgentError, AgentPaths, ScanEngine, baseline_rule_set, enroll, heartbeat_once, load_config,
+    report_scan,
+};
 
 /// How long the agent waits between heartbeats.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
@@ -47,6 +52,14 @@ enum Command {
         #[arg(long, default_value = "./korpus-agent")]
         data_dir: PathBuf,
     },
+    /// Checks one file and reports the result to the household server.
+    Scan {
+        /// Path of the file to check.
+        path: PathBuf,
+        /// Directory holding the device key and configuration.
+        #[arg(long, default_value = "./korpus-agent")]
+        data_dir: PathBuf,
+    },
 }
 
 /// Parses the command line, runs the selected command, and returns the process
@@ -66,6 +79,7 @@ pub async fn run() -> i32 {
             enroll_command(data_dir, server, code, pin, name).await
         }
         Command::Run { data_dir } => run_command(data_dir).await,
+        Command::Scan { path, data_dir } => scan_command(path, data_dir).await,
     };
 
     if let Err(message) = result {
@@ -120,6 +134,58 @@ async fn run_command(data_dir: PathBuf) -> Result<(), String> {
             }
         }
         tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+    }
+}
+
+/// Checks one file and reports the outcome to the household server.
+async fn scan_command(path: PathBuf, data_dir: PathBuf) -> Result<(), String> {
+    let start = Instant::now();
+    let paths = AgentPaths::new(data_dir);
+    let config = load_config(&paths).map_err(|error| error.user_message().to_owned())?;
+
+    let engine = ScanEngine::new(
+        baseline_rule_set(),
+        ScanLimits::default(),
+        Arc::new(move || start.elapsed()),
+    )
+    .map_err(|error| error.user_message().to_owned())?;
+
+    let outcome = engine
+        .scan_file(&path)
+        .map_err(|error| error.user_message().to_owned())?;
+
+    println!("{}", household_verdict(outcome.verdict.classification()));
+    if let Evidence::NotEvaluated(reason) = outcome.verdict.evidence() {
+        println!("{}", household_reason(*reason));
+    }
+
+    let transport = HyperTransport::new(&config.pin).map_err(|error| error.to_string())?;
+    if let Err(error) = report_scan(&paths, &config, &transport, &outcome, unix_time()).await {
+        return Err(format!(
+            "The scan result could not be sent. {}",
+            error.user_message()
+        ));
+    }
+    Ok(())
+}
+
+/// Returns the household-facing phrase for a scan classification.
+fn household_verdict(classification: Classification) -> &'static str {
+    match classification {
+        Classification::KnownMalware => "Dangerous file",
+        Classification::Suspicious => "Looks risky",
+        Classification::Clean => "No threats found",
+        Classification::Unknown => "We couldn't check this file",
+    }
+}
+
+/// Returns a plain-language explanation for a file that was not checked.
+fn household_reason(reason: NotEvaluatedReason) -> &'static str {
+    match reason {
+        NotEvaluatedReason::SizeCap => "The file is too large to check.",
+        NotEvaluatedReason::TimeCap => "Checking the file took too long.",
+        NotEvaluatedReason::ConcurrencyCap => "The device was busy checking other files.",
+        NotEvaluatedReason::ReadError => "The file could not be read.",
     }
 }
 

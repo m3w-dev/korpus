@@ -24,11 +24,14 @@ hyper-rustls = { version = "0.27", default-features = false, features = [
 ] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 korpus-crypto.workspace = true
+korpus-domain.workspace = true
 korpus-proto.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net"] }
+yara-x = { version = "1.25", default-features = false }
 
 [dev-dependencies]
 # The enrollment and heartbeat tests drive the agent through a fake
