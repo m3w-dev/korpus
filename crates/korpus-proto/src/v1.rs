@@ -79,8 +79,8 @@ pub struct ScanReportRequest {
     /// Size of the scanned file in bytes.
     pub file_size: u64,
     /// SHA-256 file fingerprint as 64 lowercase hexadecimal characters when one
-    /// was computed; absent when the size cap stopped the scan. Optional for
-    /// older peers.
+    /// was computed; absent when none was computed, for example when a cap
+    /// stopped the scan. Optional for older peers.
     #[serde(default)]
     pub file_hash: Option<String>,
     /// Classification produced by the scan.

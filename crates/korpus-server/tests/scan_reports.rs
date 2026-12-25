@@ -971,8 +971,9 @@ async fn t_035_body_device_id_must_match_header() {
 }
 
 // T-036: payload validation rejects malformed JSON, missing required fields,
-// invalid hashes, rule ids, paths, and inconsistent verdict/evidence pairs with
-// InvalidRequest; unknown extra JSON fields are accepted.
+// invalid hashes, out-of-range file sizes, rule ids, paths, the suspicious
+// verdict, and inconsistent verdict/evidence pairs with InvalidRequest; unknown
+// extra JSON fields are accepted.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_036_payload_validation_rejects_invalid_fields_and_accepts_extras() {
     let harness = harness().await;
@@ -1122,6 +1123,47 @@ async fn t_036_payload_validation_rejects_invalid_fields_and_accepts_extras() {
         device_id,
         &to_body(&malware_not_evaluated),
         "known_malware with not_evaluated evidence",
+    )
+    .await;
+
+    // KOR-6 never produces `suspicious`; both evidence kinds are rejected.
+    let mut suspicious_rule_match = valid_report_value(device_id, NOW);
+    suspicious_rule_match["verdict"] = json!("suspicious");
+    suspicious_rule_match["evidence"] =
+        json!({ "kind": "rule_match", "rule_id": "rule-a", "offset": 0 });
+    expect_invalid_request(
+        &harness.app,
+        &keypair,
+        device_id,
+        &to_body(&suspicious_rule_match),
+        "suspicious with rule_match evidence",
+    )
+    .await;
+
+    let mut suspicious_hash_match = valid_report_value(device_id, NOW);
+    suspicious_hash_match["verdict"] = json!("suspicious");
+    suspicious_hash_match["evidence"] = json!({
+        "kind": "hash_match",
+        "hash": hex_file_hash(HASH_BYTE)
+    });
+    expect_invalid_request(
+        &harness.app,
+        &keypair,
+        device_id,
+        &to_body(&suspicious_hash_match),
+        "suspicious with hash_match evidence",
+    )
+    .await;
+
+    // file_size must fit in a signed 64-bit integer for persistence.
+    let mut oversized_file = valid_report_value(device_id, NOW);
+    oversized_file["file_size"] = json!(u64::MAX);
+    expect_invalid_request(
+        &harness.app,
+        &keypair,
+        device_id,
+        &to_body(&oversized_file),
+        "a file_size that exceeds i64::MAX",
     )
     .await;
 

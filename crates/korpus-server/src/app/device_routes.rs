@@ -328,6 +328,9 @@ fn build_scan_report(
     request: &ScanReportRequest,
 ) -> Result<ScanReport, &'static str> {
     let path = ArtifactPath::parse(&request.path).ok_or("the scan report path is invalid")?;
+    if i64::try_from(request.file_size).is_err() {
+        return Err("the scan report file size is too large");
+    }
     let file_hash = request
         .file_hash
         .as_deref()
