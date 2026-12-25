@@ -1,0 +1,51 @@
+{% macro status_badge(status_phrase, removed=false) %}
+{% if removed %}
+<span class="badge badge-removed">Removed</span>
+{% elif status_phrase == "Protected" %}
+<span class="badge" data-status="{{ status_phrase }}"><img class="korpus-icon" src="/assets/icons/shield-check.svg" alt="" aria-hidden="true" width="16" height="16">{{ status_phrase }}</span>
+{% elif status_phrase == "Needs attention" %}
+<span class="badge" data-status="{{ status_phrase }}"><img class="korpus-icon" src="/assets/icons/alert-triangle.svg" alt="" aria-hidden="true" width="16" height="16">{{ status_phrase }}</span>
+{% elif status_phrase == "Action needed" %}
+<span class="badge" data-status="{{ status_phrase }}"><img class="korpus-icon" src="/assets/icons/alert-triangle.svg" alt="" aria-hidden="true" width="16" height="16">{{ status_phrase }}</span>
+{% else %}
+<span class="badge" data-status="{{ status_phrase }}">{{ status_phrase }}</span>
+{% endif %}
+{% endmacro %}
+
+{% macro device_row(device, csrf_token) %}
+<tr{% if device.is_removed %} class="is-removed"{% endif %}>
+  <td data-label="Device">
+    <span class="device-label">
+      <img class="korpus-icon" src="/assets/icons/device-desktop.svg" alt="" aria-hidden="true" width="16" height="16">
+      <span class="device-name">{{ device.name }}</span>
+    </span>
+    {% if let Some(revoke_action) = device.revoke_action.as_deref() %}
+    <details class="remove">
+      <summary>Remove device</summary>
+      <p>Remove {{ device.name }}? It will stop reporting until you add it again.</p>
+      <form method="post" action="{{ revoke_action }}">
+        <input type="hidden" name="csrf" value="{{ csrf_token }}">
+        <button class="btn btn-danger btn-sm" type="submit">Remove device</button>
+      </form>
+    </details>
+    {% endif %}
+  </td>
+  <td data-label="Status">
+    {{ status_badge(device.status_phrase, device.is_removed) }}
+  </td>
+  <td data-label="Last seen">{{ device.last_seen_phrase }}</td>
+</tr>
+{% endmacro %}
+
+{% macro setup_code_panel(issued_code, server_address, server_fingerprint) %}
+<div class="setup-code">
+  <p>
+    <img class="korpus-icon" src="/assets/icons/file-search.svg" alt="" aria-hidden="true" width="16" height="16">
+    <span class="field-label">Setup code</span>
+    <code class="code-inline">{{ issued_code }}</code>
+  </p>
+  <p>On the device, run:</p>
+  <pre><code>korpus-agent enroll --server {{ server_address }} --code {{ issued_code }} --pin {{ server_fingerprint }}</code></pre>
+  <p>This code works once. It expires in 15 minutes.</p>
+</div>
+{% endmacro %}

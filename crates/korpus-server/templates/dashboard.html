@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "macros.html" as ui %}
 
 {% block title %}Devices{% endblock %}
 
@@ -7,21 +8,21 @@
   <div>
     <h1>Devices</h1>
     {% if !household_status.is_empty() %}
-    <p><span class="badge" data-status="{{ household_status }}">{{ household_status }}</span></p>
+    <p class="mt-2 mb-0">{{ ui::status_badge(household_status) }}</p>
     {% endif %}
   </div>
   <form method="post" action="/sign-out">
     <input type="hidden" name="csrf" value="{{ csrf_token }}">
-    <button type="submit">Sign out</button>
+    <button class="btn btn-outline-secondary" type="submit">Sign out</button>
   </form>
 </header>
 
 <div class="messages">
   {% if let Some(flash) = flash.as_deref() %}
-  <p class="message" role="status" aria-live="polite">{{ flash }}</p>
+  <p class="alert alert-success" role="status" aria-live="polite">{{ flash }}</p>
   {% endif %}
   {% if let Some(error) = error.as_deref() %}
-  <p class="message message-error" role="alert" aria-live="polite">{{ error }}</p>
+  <p class="alert alert-danger" role="alert" aria-live="polite">{{ error }}</p>
   {% endif %}
 </div>
 
@@ -32,62 +33,44 @@
 </ul>
 
 {% if devices.is_empty() %}
-<p class="message">No devices yet. Add one with a setup code.</p>
+<div class="card mb-4">
+  <div class="card-body text-center text-muted">
+    <img class="korpus-icon korpus-icon-lg mb-2" src="/assets/icons/file-search.svg" alt="" aria-hidden="true" width="32" height="32">
+    <p class="m-0">No devices yet. Add one with a setup code.</p>
+  </div>
+</div>
 {% else %}
-<table>
-  <caption>Devices</caption>
-  <thead>
-    <tr>
-      <th scope="col">Device</th>
-      <th scope="col">Status</th>
-      <th scope="col">Last seen</th>
-    </tr>
-  </thead>
-  <tbody>
-    {% for device in devices %}
-    <tr{% if device.is_removed %} class="is-removed"{% endif %}>
-      <td data-label="Device">
-        <span class="device-name">{{ device.name }}</span>
-        {% if let Some(revoke_action) = device.revoke_action.as_deref() %}
-        <details class="remove">
-          <summary>Remove device</summary>
-          <p>Remove {{ device.name }}? It will stop reporting until you add it again.</p>
-          <form method="post" action="{{ revoke_action }}">
-            <input type="hidden" name="csrf" value="{{ csrf_token }}">
-            <button type="submit">Remove device</button>
-          </form>
-        </details>
-        {% endif %}
-      </td>
-      <td data-label="Status">
-        {% if device.is_removed %}
-        <span class="badge badge-removed">Removed</span>
-        {% else %}
-        <span class="badge" data-status="{{ device.status_phrase }}">{{ device.status_phrase }}</span>
-        {% endif %}
-      </td>
-      <td data-label="Last seen">{{ device.last_seen_phrase }}</td>
-    </tr>
-    {% endfor %}
-  </tbody>
-</table>
+<div class="card">
+  <table class="table korpus-devices mb-0">
+    <caption>Devices</caption>
+    <thead>
+      <tr>
+        <th scope="col">Device</th>
+        <th scope="col">Status</th>
+        <th scope="col">Last seen</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for device in devices %}
+      {{ ui::device_row(device, csrf_token) }}
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% endif %}
 
-<section class="panel" aria-labelledby="add-device-heading">
-  <h2 id="add-device-heading">Add a device</h2>
+<section class="card panel" aria-labelledby="add-device-heading">
+  <div class="card-body">
+    <h2 id="add-device-heading" class="card-title">Add a device</h2>
 
-  {% if let Some(issued_code) = issued_code.as_deref() %}
-  <div class="setup-code">
-    <p><span class="field-label">Setup code</span> <code class="code-inline">{{ issued_code }}</code></p>
-    <p>On the device, run:</p>
-    <pre><code>korpus-agent enroll --server {{ server_address }} --code {{ issued_code }} --pin {{ server_fingerprint }}</code></pre>
-    <p>This code works once. It expires in 15 minutes.</p>
+    {% if let Some(issued_code) = issued_code.as_deref() %}
+    {{ ui::setup_code_panel(issued_code, server_address, server_fingerprint) }}
+    {% endif %}
+
+    <form method="post" action="/setup-codes">
+      <input type="hidden" name="csrf" value="{{ csrf_token }}">
+      <button class="btn btn-primary" type="submit">Create a setup code</button>
+    </form>
   </div>
-  {% endif %}
-
-  <form method="post" action="/setup-codes">
-    <input type="hidden" name="csrf" value="{{ csrf_token }}">
-    <button type="submit">Create a setup code</button>
-  </form>
 </section>
 {% endblock %}
