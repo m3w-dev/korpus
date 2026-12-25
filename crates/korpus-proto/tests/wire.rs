@@ -177,15 +177,24 @@ fn t_010g_scan_report_round_trip() {
         scanned_at: 1_700_000_010,
         path: "/home/user/Downloads/archive.zip".to_owned(),
         file_size: 4_096,
+        file_hash: Some("64-lowercase-hex".to_owned()),
         verdict: v1::ScanVerdict::KnownMalware,
         evidence: v1::ScanEvidence::HashMatch {
             hash: "deadbeef".to_owned(),
         },
     };
     let request_json = serde_json::to_string(&request).expect("serialize scan report request");
+    assert!(
+        request_json.contains("\"file_hash\":\"64-lowercase-hex\""),
+        "expected file_hash in serialized request: {request_json}"
+    );
     let decoded_request: v1::ScanReportRequest =
         serde_json::from_str(&request_json).expect("deserialize scan report request");
     assert_eq!(request, decoded_request);
+    assert_eq!(
+        decoded_request.file_hash,
+        Some("64-lowercase-hex".to_owned())
+    );
 
     let response = v1::ScanReportResponse {
         server_time: 1_700_000_015,
@@ -194,6 +203,27 @@ fn t_010g_scan_report_round_trip() {
     let decoded_response: v1::ScanReportResponse =
         serde_json::from_str(&response_json).expect("deserialize scan report response");
     assert_eq!(response, decoded_response);
+}
+
+/// T-010h scan report request round-trip with absent file hash.
+#[test]
+fn t_010h_scan_report_request_without_file_hash_round_trip() {
+    let request = v1::ScanReportRequest {
+        device_id: "device-abc".to_owned(),
+        scanned_at: 1_700_000_010,
+        path: "/home/user/Downloads/archive.zip".to_owned(),
+        file_size: 4_096,
+        file_hash: None,
+        verdict: v1::ScanVerdict::Unknown,
+        evidence: v1::ScanEvidence::NotEvaluated {
+            reason: v1::NotEvaluatedReason::ReadError,
+        },
+    };
+    let request_json = serde_json::to_string(&request).expect("serialize scan report request");
+    let decoded_request: v1::ScanReportRequest =
+        serde_json::from_str(&request_json).expect("deserialize scan report request");
+    assert_eq!(request, decoded_request);
+    assert_eq!(decoded_request.file_hash, None);
 }
 
 /// T-011a scan verdict codes are stable snake_case and unknown codes are rejected.
@@ -312,6 +342,36 @@ fn t_012_scan_report_request_unknown_fields_tolerated() {
             scanned_at: 1_700_000_010,
             path: "/home/user/Downloads/archive.zip".to_owned(),
             file_size: 4_096,
+            file_hash: None,
+            verdict: v1::ScanVerdict::Clean,
+            evidence: v1::ScanEvidence::NoMatch,
+        }
+    );
+}
+
+/// T-012b scan report request omitting file_hash decodes to None (older peers).
+#[test]
+fn t_012b_scan_report_request_missing_file_hash_defaults_to_none() {
+    let json = r#"{
+        "device_id": "device-abc",
+        "scanned_at": 1700000010,
+        "path": "/home/user/Downloads/archive.zip",
+        "file_size": 4096,
+        "verdict": "clean",
+        "evidence": { "kind": "no_match" }
+    }"#;
+
+    let decoded: v1::ScanReportRequest =
+        serde_json::from_str(json).expect("missing optional file_hash must be tolerated");
+    assert_eq!(decoded.file_hash, None);
+    assert_eq!(
+        decoded,
+        v1::ScanReportRequest {
+            device_id: "device-abc".to_owned(),
+            scanned_at: 1_700_000_010,
+            path: "/home/user/Downloads/archive.zip".to_owned(),
+            file_size: 4_096,
+            file_hash: None,
             verdict: v1::ScanVerdict::Clean,
             evidence: v1::ScanEvidence::NoMatch,
         }
