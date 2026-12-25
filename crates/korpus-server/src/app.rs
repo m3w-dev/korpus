@@ -311,6 +311,7 @@ pub async fn build_router_with_info(
         .route(SCAN_REPORT_PATH, post(scan_report))
         .route("/sign-in", sign_in_routes)
         .route("/sign-out", post(sign_out))
+        .route("/assets/{*path}", get(crate::assets::serve))
         .route("/admin", get(admin))
         .route("/setup-codes", post(create_setup_code))
         .route("/devices/{id}/revoke", post(revoke_device_route))
