@@ -7,17 +7,25 @@ of the household in plain language.
 
 ## Status
 
-Enrollment and heartbeats work end to end. `korpus-domain` provides the fleet
-and telemetry models and status derivation, `korpus-proto` the version 1 wire
-types, and `korpus-crypto` Ed25519 keys, request signing, and certificate
-pinning. `korpus-server` keeps state in SQLite, issues single-use setup codes,
-signs a single administrator in over HTTPS, accepts device enrollment and
-signed heartbeats, and serves a server-rendered dashboard. `korpus-agent`
-provides the `korpus-agent` binary with `enroll` and `run`, sending signed
-heartbeats every 60 seconds.
+Enrollment and heartbeats work end to end. `korpus-domain` provides the fleet,
+telemetry, and detection models and status derivation, `korpus-proto` the
+version 1 wire types, and `korpus-crypto` Ed25519 keys, request signing, and
+certificate pinning. `korpus-server` keeps state in SQLite, issues single-use
+setup codes, signs a single administrator in over HTTPS, accepts device
+enrollment, signed heartbeats, and signed scan reports, and serves a
+server-rendered dashboard with self-hosted Tabler/Bootstrap 5, Tabler Icons,
+Inter, and HTMX assets. `korpus-agent` provides the `korpus-agent` binary with
+`enroll`, `run`, and `scan`: it sends signed heartbeats every 60 seconds, and
+`scan <path>` hashes one file with SHA-256, runs YARA-X rules, applies the
+built-in baseline rule and hash set, enforces 100 MiB size, 30 second time, and
+two-scan concurrency caps, prints a plain-language verdict, and submits a signed
+scan report to the server.
 
-Not yet delivered: scanning, real-time protection, signed content bundles,
-`korpus-cli` commands, and named users, roles, or MFA.
+Not yet delivered: real-time protection, signed content bundles, `korpus-cli`
+commands, and named users, roles, or MFA. The built-in baseline rules and hash
+set (currently only the EICAR test file) are provisional until signed bundles
+arrive. Scan reports are not queued when the server is unreachable: the verdict
+still prints, the report is not sent, and the command exits with code `1`.
 
 Feature work is tracked in the project's issue tracker rather than planned in
 this file.
@@ -43,8 +51,10 @@ placeholder; it is not a workspace member, and its eventual role is deferred.
 
 Rust comes from `rust-toolchain.toml`, which pins 1.97.0 with the `rustfmt` and
 `clippy` components; rustup installs that toolchain automatically on first use.
-`cargo build`, `cargo fmt`, `cargo clippy`, and `cargo test` need nothing
-further.
+Building `korpus-agent` also requires a C compiler for YARA-X's wasmtime build
+helpers (YARA-X is BSD-3-Clause, wasmtime Apache-2.0 WITH LLVM-exception, both
+accepted in `deny.toml`). With that in place, `cargo build`, `cargo fmt`,
+`cargo clippy`, and `cargo test` need nothing further.
 
 `cargo deny check` needs the cargo-deny tool, installed once at the version CI
 uses with:
@@ -67,9 +77,11 @@ cargo deny check
 CI runs the formatting, clippy, and test commands on Linux, Windows, and macOS,
 and runs `cargo deny check` in a separate job.
 
-`cargo test --workspace --locked` runs the workspace test suite; 70 tests
-currently pass, covering the domain models, wire types, cryptography, store,
-server routes, dashboard, and agent enrollment and heartbeats.
+`cargo test --workspace --locked` runs the workspace test suite; 120 tests
+currently pass, covering the domain models, detection and scan modeling, wire
+types, cryptography, store, server routes, scan-report endpoint and storage,
+dashboard with scan results and self-hosted assets, and agent enrollment,
+heartbeats, and scanning with its resource caps.
 
 ## Running the server and agent
 
@@ -88,9 +100,12 @@ cargo run -p korpus-server -- serve --data-dir ./korpus-data --bind 127.0.0.1:84
 
 On first run, `serve` generates `cert.pem` and `key.pem` in the data directory
 and prints the household id and certificate fingerprint. It serves the
-server-rendered dashboard at `/admin`, with sign-in at `/sign-in`.
-`--public-url` sets the URL agents use; it is required when `--bind` is
-unspecified (`0.0.0.0` or `::`) and otherwise defaults to `https://<bind>`.
+server-rendered dashboard at `/admin`, with sign-in at `/sign-in`, and serves
+its self-hosted browser assets under `/assets/...`. The dashboard shows scan
+results newest first (at most 20), with plain-language verdicts and a Details
+disclosure for the file fingerprint, known-threat id when a rule matched, and
+file path. `--public-url` sets the URL agents use; it is required when `--bind`
+is unspecified (`0.0.0.0` or `::`) and otherwise defaults to `https://<bind>`.
 `--heartbeat-skew` sets the accepted clock skew in seconds and defaults to 300.
 The certificate is self-signed, so browsers show a warning; agents pin the
 fingerprint instead.
@@ -105,22 +120,33 @@ Sign in, issue a setup code, and enroll a device. Setup codes are 10 characters,
 single-use, expire in 15 minutes, and are shown once. Device requests are
 Ed25519-signed over method, path, body hash, timestamp, and device id; the
 timestamp is bounded by the configured skew, heartbeat timestamps must strictly
-advance, and revoked devices are refused at write time.
+advance, and revoked devices are refused at write time. Signed scan reports go
+to `/v1/scan-reports`; the server checks the signature, both the header and scan
+timestamps against the configured skew, and that the device exists and is not
+revoked, then stores each report append-only under its household.
 
 ```
 cargo run -p korpus-agent -- enroll --server https://<host>:8443 --code <setup code> --pin <fingerprint> --name "Kitchen laptop" --data-dir ./korpus-agent
 cargo run -p korpus-agent -- run --data-dir ./korpus-agent
+cargo run -p korpus-agent -- scan /path/to/file.pdf --data-dir ./korpus-agent
 ```
 
 `enroll` defaults `--name` to the machine hostname and `--data-dir` to
 `./korpus-agent`. It writes `device.key` (mode `0600` on Unix) and `agent.json`
 to the data directory. `run` sends a signed heartbeat every 60 seconds. Revoking
 a device in the dashboard makes its next request receive `401` and shows it as
-"Removed".
+"Removed". `scan` requires an enrolled data directory, checks one regular file,
+prints the verdict in plain language, and posts a signed report; it exits `0` on
+success, and if the report cannot be sent it warns and exits `1`.
 
-Known limits: the browser warning for the self-signed certificate, and a crash
+Known limits: the browser warning for the self-signed certificate; a crash
 between the enrollment commit and its response consumes the setup code without
-delivering the device id (revoke the orphaned device and issue another code).
+delivering the device id (revoke the orphaned device and issue another code);
+scanning is single-file and on demand only, with no directory scans or
+system-path skipping; the built-in baseline rules and hash set are provisional
+until signed bundles arrive; and scan reports are not queued when the server is
+unreachable (the verdict prints, the report is not sent, and the command exits
+`1`).
 
 ## License
 
